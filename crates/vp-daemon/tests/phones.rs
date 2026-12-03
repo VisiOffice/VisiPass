@@ -27,6 +27,10 @@ type Aead = hpke::aead::ChaCha20Poly1305;
 struct Vault {
     phones: Arc<Mutex<BTreeMap<PairingId, Vec<u8>>>>,
     locked: Arc<Mutex<bool>>,
+    /// The phones, for unlocking as the native vault does.
+    unlocking: Arc<std::sync::OnceLock<Arc<Phones>>>,
+    /// The key a phone gave back.
+    unlocked_with: Arc<Mutex<Option<[u8; 32]>>>,
 }
 
 impl PairingStore for Vault {
@@ -52,12 +56,35 @@ impl PairingStore for Vault {
         })
     }
 
+    fn relay_secret(&self) -> Option<Zeroizing<[u8; 32]>> {
+        (!*self.locked.lock().unwrap()).then(|| Zeroizing::new([0x11; 32]))
+    }
+
     fn confirm_password(&self, password: Secret) -> BoxFuture<'_, Result<(), Failure>> {
         Box::pin(async move {
             if password.expose() == "hunter2!" {
                 Ok(())
             } else {
                 Err(Failure::new("Wrong master password"))
+            }
+        })
+    }
+
+    /// The phones only; nobody types the master password here.
+    fn unlock(&self) -> BoxFuture<'_, Result<(), Failure>> {
+        Box::pin(async move {
+            if !*self.locked.lock().unwrap() {
+                return Ok(());
+            }
+            let phones = self.unlocking.get().unwrap().clone();
+            match phones.phone_unlock(None).await {
+                vp_native::PhoneUnlock::Key(key) => {
+                    *self.unlocked_with.lock().unwrap() = Some(*key);
+                    *self.locked.lock().unwrap() = false;
+                    Ok(())
+                }
+                vp_native::PhoneUnlock::Denied => Err(Failure::new("denied on the phone")),
+                vp_native::PhoneUnlock::NoAnswer => Err(Failure::new("nobody answered")),
             }
         })
     }
@@ -290,6 +317,7 @@ struct Setup {
 async fn setup() -> Setup {
     let vault = Vault::default();
     let phones = Phones::new(vault.clone(), 0);
+    let _ = vault.unlocking.set(phones.clone());
     let port = phones.listen().await.unwrap();
     Setup {
         vault,
@@ -300,7 +328,9 @@ async fn setup() -> Setup {
 
 /// A phone paired through the real flow.
 async fn paired(s: &Setup, name: &str) -> (SoftPhone, Invite) {
-    let invite = s.phones.open_window("https://desk.tail1234.ts.net".into());
+    let invite = s
+        .phones
+        .open_window("https://desk.tail1234.ts.net".into(), "desk".into());
     let phone = SoftPhone::new(name);
     let shown = phone.pair(s.port, &invite).await;
     let (revealed, code) = s.phones.revealed(&invite.pairing_id).await.unwrap();
@@ -372,7 +402,9 @@ async fn pairing_records_the_phone_sealed_in_the_vault() {
 #[tokio::test]
 async fn a_second_device_with_the_code_cancels_pairing_on_both_screens() {
     let s = setup().await;
-    let invite = s.phones.open_window("https://desk.tail1234.ts.net".into());
+    let invite = s
+        .phones
+        .open_window("https://desk.tail1234.ts.net".into(), "desk".into());
     let phone = SoftPhone::new("mine");
     let agent = SoftPhone::new("the agent's");
     let (status, _) = http(
@@ -409,7 +441,9 @@ async fn a_second_device_with_the_code_cancels_pairing_on_both_screens() {
 #[tokio::test]
 async fn a_commit_without_the_codes_secret_changes_nothing() {
     let s = setup().await;
-    let invite = s.phones.open_window("https://desk.tail1234.ts.net".into());
+    let invite = s
+        .phones
+        .open_window("https://desk.tail1234.ts.net".into(), "desk".into());
     let mut guess = invite.clone();
     guess.secret = Zeroizing::new([7; 32]);
     let stranger = SoftPhone::new("stranger");
@@ -431,7 +465,9 @@ async fn a_commit_without_the_codes_secret_changes_nothing() {
 #[tokio::test]
 async fn a_reveal_of_other_keys_than_committed_is_refused() {
     let s = setup().await;
-    let invite = s.phones.open_window("https://desk.tail1234.ts.net".into());
+    let invite = s
+        .phones
+        .open_window("https://desk.tail1234.ts.net".into(), "desk".into());
     let phone = SoftPhone::new("mine");
     let (status, _) = http(
         s.port,
@@ -753,4 +789,483 @@ async fn a_phone_polling_too_fast_is_slowed() {
     assert!(statuses[..120].iter().all(|s| *s == 200));
     assert_eq!(statuses[124], 429);
     drop(phone);
+}
+
+// ---- The relay ------------------------------------------------------------------
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::tungstenite::Message;
+
+type Socket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+/// visipassd's connection as the relay sees it: the path and bearer it
+/// connected with, and the socket.
+struct Connected {
+    path: String,
+    bearer: String,
+    socket: Socket,
+    pushes: Vec<String>,
+    next: u64,
+}
+
+impl Connected {
+    /// A phone's request passed down; visipassd's reply. Pushes that arrive
+    /// meanwhile are kept.
+    async fn ask(&mut self, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        self.next += 1;
+        let down = serde_json::json!({
+            "id": self.next, "method": method, "path": path, "body": STANDARD.encode(body),
+        });
+        self.socket
+            .send(Message::Text(down.to_string().into()))
+            .await
+            .unwrap();
+        loop {
+            let up = self.frame().await;
+            if let Some(push) = up["push"].as_str() {
+                self.pushes.push(push.into());
+                continue;
+            }
+            assert_eq!(up["id"], self.next);
+            return (
+                up["status"].as_u64().unwrap() as u16,
+                STANDARD.decode(up["body"].as_str().unwrap()).unwrap(),
+            );
+        }
+    }
+
+    async fn frame(&mut self) -> serde_json::Value {
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(5), self.socket.next())
+                .await
+                .expect("visipassd said nothing")
+                .unwrap()
+                .unwrap();
+            if let Message::Text(text) = message
+                && text.as_str() != "ping"
+            {
+                return serde_json::from_str(text.as_str()).unwrap();
+            }
+        }
+    }
+}
+
+/// A relay on loopback; each connection visipassd makes arrives on the channel.
+#[allow(clippy::result_large_err)] // tungstenite's handshake callback type
+async fn fake_relay() -> (String, tokio::sync::mpsc::UnboundedReceiver<Connected>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let seen = Arc::new(Mutex::new((String::new(), String::new())));
+            let record = seen.clone();
+            let socket = tokio_tungstenite::accept_hdr_async(
+                stream,
+                move |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                      response| {
+                    *record.lock().unwrap() = (
+                        request.uri().path().to_string(),
+                        request
+                            .headers()
+                            .get("authorization")
+                            .map(|v| v.to_str().unwrap().to_string())
+                            .unwrap_or_default(),
+                    );
+                    Ok(response)
+                },
+            )
+            .await
+            .unwrap();
+            let (path, bearer) = seen.lock().unwrap().clone();
+            let _ = sender.send(Connected {
+                path,
+                bearer,
+                socket,
+                pushes: vec![],
+                next: 0,
+            });
+        }
+    });
+    (url, receiver)
+}
+
+impl SoftPhone {
+    fn push_token(&self, invite: &Invite, token: &[u8]) -> Vec<u8> {
+        let kem_p = DaemonKey::from_bytes(&self.kem.to_bytes()).unwrap();
+        PushToken::seal(&kem_p, &invite.kem_d, &invite.pairing_id, token)
+            .unwrap()
+            .encode()
+    }
+}
+
+#[tokio::test]
+async fn a_phone_pairs_and_answers_through_the_relay() {
+    let (relay, mut connections) = fake_relay().await;
+    let vault = Vault::default();
+    let phones = Phones::with_relay(vault.clone(), 0, relay.clone());
+    tokio::spawn(phones.clone().keep_tunnel());
+
+    // No phone and no pairing: no tunnel.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), connections.recv())
+            .await
+            .is_err()
+    );
+
+    let endpoint = phones.relay_endpoint().unwrap();
+    let tunnel = vp_daemon::phones::tunnel_id(&[0x11; 32]);
+    assert_eq!(endpoint, format!("{relay}/t/{tunnel}"));
+    let invite = phones.open_window(endpoint, "desk".into());
+    let mut relay = connections.recv().await.unwrap();
+    // It proves the secret the tunnel's id is the hash of.
+    assert_eq!(relay.path, format!("/t/{tunnel}/connect"));
+    assert_eq!(relay.bearer, format!("Bearer {}", "11".repeat(32)));
+    assert!(phones.wait_for_tunnel(Duration::from_secs(1)).await);
+
+    // Pairing, through the tunnel.
+    let phone = SoftPhone::new("iPhone");
+    let (status, nonce) = relay
+        .ask("POST", "/v1/pair/commit", &phone.commit(&invite).encode())
+        .await;
+    assert_eq!(status, 200);
+    let nonce = Nonce::decode(&nonce).unwrap();
+    let (status, _) = relay
+        .ask("POST", "/v1/pair/reveal", &phone.reveal(&invite).encode())
+        .await;
+    assert_eq!(status, 200);
+    let (revealed, code) = phones.revealed(&invite.pairing_id).await.unwrap();
+    assert_eq!(
+        code,
+        pairing_code(&invite.pairing_id, &invite.kem_d, &phone.body(), &nonce.n_d)
+    );
+    phones.keep(&invite.pairing_id, &revealed).unwrap();
+
+    // The phone's device token, kept in the sealed record.
+    let token = [0x5a; 32];
+    let (status, _) = relay
+        .ask("POST", "/v1/push", &phone.push_token(&invite, &token))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        phones.pairings().unwrap().unwrap()[0].push_token,
+        token.to_vec()
+    );
+
+    // A request: the relay is asked to notify that token, and nothing else.
+    let desktop = Desktop::new(Desk::Never);
+    let approver = WithPhones {
+        desktop,
+        phones: phones.clone(),
+    };
+    let asking = tokio::spawn(async move {
+        let decision = approver.ask(&prompt()).await;
+        (decision, approver.answered_by())
+    });
+    let push = relay.frame().await;
+    assert_eq!(push, serde_json::json!({ "push": "5a".repeat(32) }));
+
+    let path = format!("/v1/pending/{}", vp_daemon::phones::hex(&invite.pairing_id));
+    let (status, body) = relay.ask("GET", &path, &[]).await;
+    assert_eq!(status, 200);
+    let sealed = decode_pending(&body).unwrap().pop().unwrap();
+    let enc = <Kem as hpke::Kem>::EncappedKey::from_bytes(&sealed.sealed.enc).unwrap();
+    let sender = <Kem as hpke::Kem>::PublicKey::from_bytes(&invite.kem_d).unwrap();
+    let body = hpke::single_shot_open::<Aead, Kdf, Kem>(
+        &OpModeR::Auth(sender),
+        &phone.kem,
+        &enc,
+        &Request::info(&sealed.pairing_id),
+        &sealed.sealed.ciphertext,
+        &[],
+    )
+    .unwrap();
+    let request = Request::decode(&body).unwrap();
+    let answer = phone.answer(&invite, &request, &body, Choice::Once, None);
+    assert_eq!(relay.ask("POST", "/v1/answer", &answer).await.0, 200);
+    let (decision, by) = asking.await.unwrap();
+    assert_eq!(decision.unwrap(), Decision::Once);
+    assert_eq!(by.as_deref(), Some("iPhone"));
+
+    // The relay is held to the same routes as the loopback port.
+    assert_eq!(relay.ask("GET", "/", &[]).await.0, 404);
+    assert_eq!(relay.ask("DELETE", "/v1/answer", &[]).await.0, 404);
+}
+
+#[tokio::test]
+async fn only_the_paired_phone_sets_its_push_token() {
+    let s = setup().await;
+    let (phone, invite) = paired(&s, "phone").await;
+    let stranger = SoftPhone::new("stranger");
+    let (status, _) = http(
+        s.port,
+        "POST",
+        "/v1/push",
+        &stranger.push_token(&invite, &[1; 32]),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert!(
+        s.phones.pairings().unwrap().unwrap()[0]
+            .push_token
+            .is_empty()
+    );
+
+    assert_eq!(
+        http(
+            s.port,
+            "POST",
+            "/v1/push",
+            &phone.push_token(&invite, &[2; 32])
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        s.phones.pairings().unwrap().unwrap()[0].push_token,
+        vec![2; 32]
+    );
+    // Not paired here.
+    let other = Invite::new(
+        "https://desk.tail1234.ts.net".into(),
+        "desk".into(),
+        invite.kem_d,
+    );
+    assert_eq!(
+        http(
+            s.port,
+            "POST",
+            "/v1/push",
+            &phone.push_token(&other, &[3; 32])
+        )
+        .await
+        .0,
+        404
+    );
+    assert_eq!(http(s.port, "POST", "/v1/push", b"junk").await.0, 400);
+}
+
+// ---- Unlocking from the phone ------------------------------------------------------
+
+impl SoftPhone {
+    /// Fetches an unlock request and opens it as the app would: `Held` from
+    /// this pairing's daemon first, then the request from the `kem_L` it names.
+    async fn pending_unlock(&self, port: u16, invite: &Invite) -> Option<(Request, Vec<u8>, Held)> {
+        let path = format!("/v1/pending/{}", vp_daemon::phones::hex(&invite.pairing_id));
+        let (status, body) = http(port, "GET", &path, &[]).await;
+        if status != 200 {
+            return None;
+        }
+        let sealed = decode_pending(&body).unwrap().pop()?;
+        let kem = DaemonKey::from_bytes(&self.kem.to_bytes()).unwrap();
+        let held = Held::open(
+            sealed.held.as_ref().unwrap(),
+            &kem,
+            &invite.kem_d,
+            &invite.pairing_id,
+        )
+        .unwrap();
+        let enc = <Kem as hpke::Kem>::EncappedKey::from_bytes(&sealed.sealed.enc).unwrap();
+        let sender = <Kem as hpke::Kem>::PublicKey::from_bytes(&held.kem_l).unwrap();
+        let body = hpke::single_shot_open::<Aead, Kdf, Kem>(
+            &OpModeR::Auth(sender),
+            &self.kem,
+            &enc,
+            &Request::info(&sealed.pairing_id),
+            &sealed.sealed.ciphertext,
+            &[],
+        )
+        .unwrap();
+        Some((Request::decode(&body).unwrap(), body, held))
+    }
+
+    fn answer_unlock(
+        &self,
+        invite: &Invite,
+        request: &Request,
+        body: &[u8],
+        choice: Choice,
+        held: &Held,
+    ) -> Vec<u8> {
+        let hash = Request::hash(body);
+        let answer = Answer {
+            request_id: request.request_id,
+            request_hash: hash,
+            choice,
+            value: (choice != Choice::Deny).then(|| {
+                Answer::seal_key(&held.kem_l, &invite.pairing_id, &hash, &held.key).unwrap()
+            }),
+        }
+        .encode();
+        SignedAnswer {
+            pairing_id: invite.pairing_id,
+            signature: self.sign(&Answer::signed_bytes(&invite.pairing_id, &answer)),
+            answer,
+        }
+        .encode()
+    }
+}
+
+/// Locks the vault as the native vault does with phone unlock on: `K` to the
+/// phones, then the records are out of reach. Returns `K`.
+fn lock_with_handoff(s: &Setup, until: u64) -> [u8; 32] {
+    let key = vp_crypto::random::<32>();
+    let records = s.vault.phones().unwrap().unwrap();
+    let handed = s.phones.hand_off(vp_native::Handoff {
+        key: &key,
+        lock_id: [3; 16],
+        until,
+        phones: &records,
+        relay_secret: Zeroizing::new([0x11; 32]),
+    });
+    assert!(handed);
+    *s.vault.locked.lock().unwrap() = true;
+    key
+}
+
+async fn unlock_question(
+    s: &Setup,
+    phone: &SoftPhone,
+    invite: &Invite,
+) -> (Request, Vec<u8>, Held) {
+    for _ in 0..100 {
+        if let Some(found) = phone.pending_unlock(s.port, invite).await {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the phone was never asked to unlock");
+}
+
+#[tokio::test]
+async fn one_answer_on_the_phone_unlocks_and_approves() {
+    let s = setup().await;
+    let (phone, invite) = paired(&s, "Robert's iPhone").await;
+    let key = lock_with_handoff(&s, vp_daemon::phones::now() + 3600);
+    let approver = WithPhones {
+        desktop: Desktop::new(Desk::Never),
+        phones: s.phones.clone(),
+    };
+    let asked = prompt();
+    let (decision, ()) = tokio::join!(approver.ask(&asked), async {
+        let (request, body, held) = unlock_question(&s, &phone, &invite).await;
+        assert_eq!(request.kind, Kind::Unlock);
+        assert_eq!(request.prompt.action, "inject 1 secret into a command");
+        assert_eq!(*held.key, key);
+        let reply = http(
+            s.port,
+            "POST",
+            "/v1/answer",
+            &phone.answer_unlock(&invite, &request, &body, Choice::Task, &held),
+        )
+        .await;
+        assert_eq!(reply.0, 200, "{}", String::from_utf8_lossy(&reply.1));
+    });
+    assert_eq!(decision.unwrap(), Decision::Task);
+    assert_eq!(*s.vault.unlocked_with.lock().unwrap(), Some(key));
+    assert!(!*s.vault.locked.lock().unwrap());
+    assert_eq!(approver.answered_by().as_deref(), Some("Robert's iPhone"));
+}
+
+#[tokio::test]
+async fn denying_on_the_phone_keeps_the_vault_locked() {
+    let s = setup().await;
+    let (phone, invite) = paired(&s, "phone").await;
+    lock_with_handoff(&s, vp_daemon::phones::now() + 3600);
+    let approver = WithPhones {
+        desktop: Desktop::new(Desk::Never),
+        phones: s.phones.clone(),
+    };
+    let asked = prompt();
+    let (decision, ()) = tokio::join!(approver.ask(&asked), async {
+        let (request, body, held) = unlock_question(&s, &phone, &invite).await;
+        let reply = http(
+            s.port,
+            "POST",
+            "/v1/answer",
+            &phone.answer_unlock(&invite, &request, &body, Choice::Deny, &held),
+        )
+        .await;
+        assert_eq!(reply.0, 200);
+    });
+    assert_eq!(decision.unwrap(), Decision::Deny);
+    assert!(*s.vault.locked.lock().unwrap());
+    assert!(s.vault.unlocked_with.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn an_unlock_answer_without_the_key_or_from_another_phone_counts_as_none() {
+    let s = setup().await;
+    let (phone, invite) = paired(&s, "phone").await;
+    lock_with_handoff(&s, vp_daemon::phones::now() + 3600);
+    let unlocking = tokio::spawn({
+        let phones = s.phones.clone();
+        async move { phones.phone_unlock(Some("unlock your vault".into())).await }
+    });
+    let (request, body, held) = unlock_question(&s, &phone, &invite).await;
+    assert_eq!(request.choices, vec![Choice::Deny, Choice::Once]);
+
+    // "Once" with no key.
+    let hash = Request::hash(&body);
+    let keyless = Answer {
+        request_id: request.request_id,
+        request_hash: hash,
+        choice: Choice::Once,
+        value: None,
+    }
+    .encode();
+    let keyless = SignedAnswer {
+        pairing_id: invite.pairing_id,
+        signature: phone.sign(&Answer::signed_bytes(&invite.pairing_id, &keyless)),
+        answer: keyless,
+    };
+    assert_eq!(
+        http(s.port, "POST", "/v1/answer", &keyless.encode())
+            .await
+            .0,
+        422
+    );
+    // Signed by another phone.
+    let impostor = SoftPhone::new("impostor");
+    let forged = impostor.answer_unlock(&invite, &request, &body, Choice::Once, &held);
+    assert_eq!(http(s.port, "POST", "/v1/answer", &forged).await.0, 403);
+
+    let good = phone.answer_unlock(&invite, &request, &body, Choice::Once, &held);
+    assert_eq!(http(s.port, "POST", "/v1/answer", &good).await.0, 200);
+    assert!(matches!(
+        unlocking.await.unwrap(),
+        vp_native::PhoneUnlock::Key(key) if *key == *held.key
+    ));
+}
+
+#[tokio::test]
+async fn after_its_days_the_phone_is_not_asked_to_unlock() {
+    let s = setup().await;
+    let (phone, invite) = paired(&s, "phone").await;
+    let past = vp_daemon::phones::now() - 1;
+    let key = vp_crypto::random::<32>();
+    let records = s.vault.phones().unwrap().unwrap();
+    s.phones.hand_off(vp_native::Handoff {
+        key: &key,
+        lock_id: [3; 16],
+        until: past,
+        phones: &records,
+        relay_secret: Zeroizing::new([0x11; 32]),
+    });
+    *s.vault.locked.lock().unwrap() = true;
+    let desktop = Desktop::new(Desk::After(Duration::from_millis(100), Decision::Deny));
+    let approver = WithPhones {
+        desktop: desktop.clone(),
+        phones: s.phones.clone(),
+    };
+    assert_eq!(approver.ask(&prompt()).await.unwrap(), Decision::Deny);
+    assert_eq!(desktop.asked.lock().unwrap().len(), 1, "only the desktop");
+    assert!(phone.pending_unlock(s.port, &invite).await.is_none());
+    assert!(matches!(
+        s.phones.phone_unlock(None).await,
+        vp_native::PhoneUnlock::NoAnswer
+    ));
 }
