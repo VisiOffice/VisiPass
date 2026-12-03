@@ -177,7 +177,11 @@ describe("notifications", () => {
     expect(headers["apns-topic"]).toBe("app.visipass.ios");
     expect(headers.authorization).toMatch(/^bearer [\w-]+\.[\w-]+\.[\w-]+$/);
     expect(JSON.parse(pushes[0].init.body as string)).toEqual({
-      aps: { alert: { title: "VisiPass", body: "An agent is waiting for you." }, sound: "default" },
+      aps: {
+        alert: { title: "VisiPass", body: "An agent is waiting for you." },
+        sound: "default",
+        "interruption-level": "time-sensitive",
+      },
     });
   });
 

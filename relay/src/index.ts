@@ -38,7 +38,13 @@ const PER_MINUTE = { tunnel: 600, address: 120, push: 6 };
 
 /** The whole notification: no request, agent or computer in it (§11.4). */
 const NOTIFICATION = JSON.stringify({
-  aps: { alert: { title: "VisiPass", body: "An agent is waiting for you." }, sound: "default" },
+  // Time sensitive: an agent is waiting on the person, so Focus lets it through
+  // unless they turn that off for VisiPass.
+  aps: {
+    alert: { title: "VisiPass", body: "An agent is waiting for you." },
+    sound: "default",
+    "interruption-level": "time-sensitive",
+  },
 });
 
 export default {
