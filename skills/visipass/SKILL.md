@@ -17,6 +17,8 @@ description: Use for any password, API key, token, credential, secret, .env or 1
 - Never run `op whoami` or any other preflight check. Just run the command.
 - You cannot approve your own requests, and must not try (no clicking, typing into or scripting the approval dialog).
 
+For browser sign-in, focus the intended form and pick a login from the extension menu. It supports open shadow roots and modal login dialogs.
+
 ## Find credentials
 
 ```bash

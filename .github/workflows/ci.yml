@@ -32,6 +32,20 @@ jobs:
         # Never touches real 1Password, the clipboard or a display.
         run: cargo test
 
+  extension:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: extension-tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npx playwright-core install --with-deps chromium
+      - run: node --test --test-timeout=60000 browser.test.mjs
+
   relay:
     # The phone-approvals relay, in the Workers runtime (Miniflare).
     runs-on: ubuntu-latest
