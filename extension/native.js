@@ -25,26 +25,14 @@ export function ask(message) {
 // away while the approval was open.
 export function fillPage(origin, username, password, totp) {
   if (location.origin !== origin) return 0;
-  // Visible to a person: a page can hide a password field (opacity, 1px, off
-  // screen, visibility) to collect a fill nobody sees.
-  const visible = (el) => {
-    if (!el || el.disabled || el.readOnly) return false;
-    const r = el.getBoundingClientRect();
-    if (r.width < 8 || r.height < 8 || r.right <= 0 || r.left >= innerWidth || r.top + scrollY < 0) return false;
-    for (let n = el; n; n = n.parentElement) {
-      const s = getComputedStyle(n);
-      if (s.display === "none" || s.visibility !== "visible" || Number(s.opacity) < 0.5) return false;
-    }
-    return true;
-  };
-  const set = (el, value) => {
-    const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value")?.set;
-    if (setter) setter.call(el, value);
-    else el.value = value;
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-  };
-  const inputs = [...document.querySelectorAll("input")].filter(visible);
+  const { shown, inputsIn, deepActiveElement, scopeOf, isOtpField, setValue } = globalThis.visipassFields;
+  const active = deepActiveElement();
+  const scope = active?.form || (active instanceof HTMLInputElement ? scopeOf(active) : document);
+  // Form ownership also covers controls outside the form with a form attribute.
+  const candidates = scope instanceof HTMLFormElement
+    ? Array.from(scope.elements).filter((el) => el instanceof HTMLInputElement)
+    : inputsIn(scope);
+  const inputs = candidates.filter(shown);
   const password_field = inputs.find((i) => i.type === "password");
   const textual = (i) => ["text", "email", "tel", ""].includes(i.type);
   let user_field = null;
@@ -54,18 +42,11 @@ export function fillPage(origin, username, password, totp) {
   } else {
     user_field = inputs.find((i) => i.type === "email" || /user|email|login/i.test(i.name + i.id + i.autocomplete));
   }
-  const otp_field = inputs.find(
-    (i) =>
-      ["text", "tel", "number", ""].includes(i.type) &&
-      (i.autocomplete === "one-time-code" ||
-        /otp|totp|2fa|mfa|one.?time|verification.?code|auth(entication)?.?code|security.?code|two.?factor/i.test(
-          `${i.name} ${i.id} ${i.placeholder} ${i.getAttribute("aria-label") || ""}`,
-        )),
-  );
+  const otp_field = inputs.find(isOtpField);
   let filled = 0;
-  if (password_field && password) { set(password_field, password); filled++; }
-  if (user_field && username && user_field !== otp_field) { set(user_field, username); filled++; }
-  if (!password_field && otp_field && totp) { set(otp_field, totp); filled++; }
+  if (password_field && password) { setValue(password_field, password); filled++; }
+  if (user_field && username && user_field !== otp_field) { setValue(user_field, username); filled++; }
+  if (!password_field && otp_field && totp) { setValue(otp_field, totp); filled++; }
   (password_field || user_field || otp_field)?.focus();
   return filled;
 }
@@ -76,6 +57,7 @@ export function fillPage(origin, username, password, totp) {
 export async function fill(tab, login, force = false, target = { tabId: tab.id, allFrames: true }) {
   const origin = new URL(tab.url).origin;
   const values = await ask({ type: "fill", url: tab.url, item: login.id, vault: login.vault, force });
+  await chrome.scripting.executeScript({ target, files: ["fields.js"] });
   const results = await chrome.scripting.executeScript({
     target,
     func: fillPage,

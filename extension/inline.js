@@ -28,13 +28,13 @@
   // Shared by the menu and the save card. The theme's font is monospace, so it
   // only sets passwords and codes; text uses the system's interface font.
   const BASE = `
-      :host { --bg:#1a1b26; --fg:#c0caf5; --accent:#7aa2f7; --muted:#9aa5ce; --danger:#f7768e;
+      .theme { all: initial; --bg:#1a1b26; --fg:#c0caf5; --accent:#7aa2f7; --muted:#9aa5ce; --danger:#f7768e;
         --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Noto Sans", "Helvetica Neue", Arial, sans-serif;
         --mono: ui-monospace, monospace;
         --surface: color-mix(in srgb, var(--fg) 6%, var(--bg)); --surface-2: color-mix(in srgb, var(--fg) 11%, var(--bg));
         --line: color-mix(in srgb, var(--fg) 14%, transparent); }
       @media (prefers-color-scheme: light) {
-        :host { --bg:#ffffff; --fg:#1f2328; --accent:#2f6fde; --muted:#5f6b7a; --danger:#c93c4a; }
+        .theme { --bg:#ffffff; --fg:#1f2328; --accent:#2f6fde; --muted:#5f6b7a; --danger:#c93c4a; }
       }
       * { box-sizing: border-box; }`;
   const KEY =
@@ -82,31 +82,8 @@
       return reply.result;
     });
 
-  const hintOf = (el) =>
-    `${el.autocomplete} ${el.name} ${el.id} ${el.getAttribute("aria-label") || ""} ${el.placeholder}`;
-  const scopeOf = (el) => el.form || el.closest("form, [role=dialog], main") || document.body;
-
-  // A two-factor code field.
-  function isOtpField(el) {
-    if (!(el instanceof HTMLInputElement) || el.disabled || el.readOnly) return false;
-    if (!["text", "tel", "number", ""].includes(el.type)) return false;
-    if (el.autocomplete === "one-time-code") return true;
-    return /(^|[^a-z])(otp|totp|2fa|mfa)([^a-z]|$)|one.?time|verification.?code|auth(entication)?.?code|security.?code|two.?factor/i.test(
-      hintOf(el),
-    );
-  }
-
-  // A password field for a new password: sign-up, or the new one on a change form.
-  function isNewPassword(el) {
-    if (!(el instanceof HTMLInputElement) || el.type !== "password" || el.disabled || el.readOnly) return false;
-    if (/new-password/.test(el.autocomplete)) return true;
-    if (/current-password/.test(el.autocomplete)) return false;
-    if (/new|create|confirm|repeat|sign.?up|register/i.test(hintOf(el))) return true;
-    const fields = [...scopeOf(el).querySelectorAll("input[type=password]")];
-    // Two: password and confirmation. Three: current, new, confirmation.
-    if (fields.length === 2 || (fields.length >= 3 && fields.indexOf(el) > 0)) return true;
-    return /sign.?up|register|create.{0,16}account|join/i.test(`${document.title} ${location.pathname}`);
-  }
+  const { hintOf, scopeOf, isOtpField, isNewPassword, isLoginField, setValue, shown,
+    composedParent, deepActiveElement } = globalThis.visipassFields;
 
   // The username that goes with a password field: the nearest textual field
   // before it that looks like one.
@@ -121,28 +98,6 @@
     return field ? field.value.trim() : "";
   }
 
-  // Sets a value the way typing does, so frameworks notice.
-  function setValue(el, value) {
-    const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value")?.set;
-    if (setter) setter.call(el, value);
-    else el.value = value;
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-  }
-
-  // A field we offer to fill: a password, or a username/email next to one.
-  function isLoginField(el) {
-    if (!(el instanceof HTMLInputElement) || el.disabled || el.readOnly) return false;
-    if (el.type === "password") return true;
-    if (!["text", "email", "tel", ""].includes(el.type)) return false;
-    const hint = `${el.autocomplete} ${el.name} ${el.id} ${el.getAttribute("aria-label") || ""} ${el.placeholder}`;
-    if (/search|query|coupon|promo|captcha|one-time-code|otp/i.test(hint)) return false;
-    if (/username|email|e-mail/i.test(el.autocomplete)) return true;
-    const scope = el.form || el.closest("form, [role=dialog], main, body");
-    const hasPassword = scope && scope.querySelector("input[type=password]");
-    return Boolean(hasPassword) || (/user|login|email|account|sign.?in/i.test(hint) && el.type !== "tel");
-  }
-
   let host = null;
   let root = null;
   let field = null;
@@ -152,6 +107,7 @@
   let menuOpen = false;
   let dismissed = new WeakSet();
   let menuVisible = false;
+  let menuObserver;
   // "login", "new" (suggest a password) or "otp" (fill a two-factor code).
   let mode = "login";
   let suggestion = null;
@@ -159,6 +115,34 @@
   let options = false;
   // This site asked not to open the menu by itself; the mark still shows.
   let quiet = false;
+
+  function modalOf(element) {
+    for (let el = element; el; el = composedParent(el)) {
+      if (el.matches("dialog:modal")) return el;
+    }
+    return null;
+  }
+
+  function mount(element, modal) {
+    const parent = modal || document.documentElement;
+    const moved = element.parentNode !== parent;
+    if (moved) parent.append(element);
+    if (modal) {
+      element.popover = "manual";
+      if (!element.matches(":popover-open")) element.showPopover();
+    } else {
+      element.removeAttribute("popover");
+    }
+    return moved;
+  }
+
+  function observeVisibility(node, update) {
+    const observer = new IntersectionObserver((entries) => {
+      update(entries[entries.length - 1].isVisible === true);
+    }, { trackVisibility: true, delay: 100 });
+    observer.observe(node);
+    return observer;
+  }
 
   function ensureUi() {
     if (host) return;
@@ -197,22 +181,14 @@
       .more:hover, .more.on { background: var(--surface-2); color: var(--fg); }
       .more svg { width: 16px; height: 16px; color: currentColor; }
     </style>
-    <button class="mark" title="VisiPass">${MARK}<span class="count"></span></button>
-    <div class="menu" role="listbox"></div>`;
+    <div class="theme"><button class="mark" title="VisiPass">${MARK}<span class="count"></span></button>
+    <div class="menu" role="listbox"></div></div>`;
     root.querySelector(".mark").addEventListener("mousedown", (e) => {
       if (!e.isTrusted) return;
       e.preventDefault(); // keep focus in the field
       menuOpen ? closeMenu() : openMenu();
     });
-    (document.documentElement || document.body).append(host);
-    // Visible means unobscured, unfaded and untransformed for at least 100ms.
-    new IntersectionObserver(
-      (entries) => {
-        menuVisible = entries[entries.length - 1].isVisible === true;
-      },
-      { trackVisibility: true, delay: 100 },
-    ).observe(root.querySelector(".menu"));
-    applyTheme(host);
+    applyTheme(root.querySelector(".theme"));
   }
 
   function applyTheme(target) {
@@ -389,18 +365,6 @@
     if (root) root.querySelector(".menu").style.display = "none";
   }
 
-  // A field a person can see: a page can hide one to collect a fill nobody sees.
-  function shown(el) {
-    if (!el || !el.isConnected) return false;
-    const r = el.getBoundingClientRect();
-    if (r.width < 8 || r.height < 8) return false;
-    for (let n = el; n; n = n.parentElement) {
-      const s = getComputedStyle(n);
-      if (s.display === "none" || s.visibility !== "visible" || Number(s.opacity) < 0.5) return false;
-    }
-    return true;
-  }
-
   async function unlock() {
     renderMenu("Unlock in the VisiPass window…");
     try {
@@ -508,6 +472,11 @@
     quiet = Boolean(result.quiet);
     if (!locked && !entries().length) return hide();
     ensureUi();
+    if (mount(host, modalOf(target))) {
+      menuVisible = false;
+      menuObserver?.disconnect();
+      menuObserver = observeVisibility(root.querySelector(".menu"), (visible) => { menuVisible = visible; });
+    }
     selected = 0;
     updateMark();
     place();
@@ -520,7 +489,7 @@
     "focusin",
     (e) => {
       const target = e.composedPath()[0];
-      if (host && e.target === host) return;
+      if (host && e.composedPath().includes(host)) return;
       if ((isLoginField(target) || isOtpField(target)) && shown(target)) show(target);
       else hide();
     },
@@ -626,6 +595,7 @@
   let card = null;
   let cardRoot = null;
   let cardVisible = false;
+  let cardObserver;
   let cardTimer = null;
 
   function ensureCard() {
@@ -664,19 +634,13 @@
         font-weight: 700; font-size: 14px; background: hsl(var(--h) 55% 50% / .18); color: color-mix(in srgb, hsl(var(--h) 60% 55%) 75%, var(--fg)); }
       .avatar.glyph { background: var(--surface-2); color: var(--fg); }
       .avatar svg { width: 17px; height: 17px; }
-    </style><div class="card"></div>`;
-    (document.documentElement || document.body).append(card);
-    new IntersectionObserver(
-      (entries) => {
-        cardVisible = entries[entries.length - 1].isVisible === true;
-      },
-      { trackVisibility: true, delay: 100 },
-    ).observe(cardRoot.querySelector(".card"));
-    applyTheme(card);
+    </style><div class="theme"><div class="card"></div></div>`;
+    applyTheme(cardRoot.querySelector(".theme"));
   }
 
   function closeCard() {
     clearTimeout(cardTimer);
+    cardObserver?.disconnect();
     card?.remove();
     card = cardRoot = null;
     cardVisible = false;
@@ -697,6 +661,11 @@
     // Another card takes the place of a passkey request's: the page hears "not allowed".
     if (pk && !String(c.status).startsWith("passkey")) settle(pk.request.id, { error: "NotAllowedError" });
     ensureCard();
+    if (mount(card, modalOf(deepActiveElement()) || document.querySelector("dialog:modal"))) {
+      cardVisible = false;
+      cardObserver?.disconnect();
+      cardObserver = observeVisibility(cardRoot.querySelector(".card"), (visible) => { cardVisible = visible; });
+    }
     clearTimeout(cardTimer);
     const box = cardRoot.querySelector(".card");
     const head = el("div", "head");

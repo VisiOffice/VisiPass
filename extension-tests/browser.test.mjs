@@ -1,0 +1,189 @@
+import assert from "node:assert/strict";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import test from "node:test";
+import { chromium } from "playwright-core";
+
+test("unpacked VisiPass extension", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "visipass-browser-"));
+  let context;
+  t.after(async () => {
+    try { await context?.close(); }
+    finally { await rm(dir, { force: true, recursive: true }); }
+  });
+  const extension = join(dir, "extension");
+  await cp(new URL("../extension/", import.meta.url), extension, { recursive: true });
+  const manifestFile = join(extension, "manifest.json");
+  const manifest = JSON.parse(await readFile(manifestFile));
+  manifest.permissions = manifest.permissions.filter((p) => p !== "nativeMessaging");
+  manifest.background.service_worker = "test-worker.js";
+  await writeFile(manifestFile, JSON.stringify(manifest));
+  await cp(new URL("fake-host.js", import.meta.url), join(extension, "fake-host.js"));
+  await writeFile(join(extension, "test-worker.js"), 'import "./fake-host.js";\nimport "./background.js";\n');
+
+  context = await chromium.launchPersistentContext(join(dir, "profile"), {
+    channel: "chromium",
+    executablePath: process.env.CHROMIUM,
+    args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
+  });
+  const worker = context.serviceWorkers()[0] || await context.waitForEvent("serviceworker");
+  const page = await context.newPage();
+  const url = "http://localhost/fixture";
+  let html = "";
+  await page.route(url, (route) => route.fulfill({ contentType: "text/html", body: html }));
+  async function fixture(body) {
+    html = '<!doctype html><meta charset=utf-8>' + body;
+    await page.goto(url);
+  }
+
+  // Inspect the shipped closed-root UI through the extension's isolated world.
+  async function inspect(host, selector) {
+    return worker.evaluate(async ({ host, selector, url }) => {
+      const [tab] = await chrome.tabs.query({ url });
+      const [{ result }] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        args: [host, selector],
+        func: async (name, selector) => {
+          const el = document.querySelector(name);
+          const node = el && chrome.dom.openOrClosedShadowRoot(el)?.querySelector(selector);
+          if (!node) return null;
+          const style = getComputedStyle(node);
+          const r = node.getBoundingClientRect();
+          const visible = await new Promise((resolve) => {
+            const observer = new IntersectionObserver(([entry]) => {
+              observer.disconnect();
+              resolve(entry.isVisible);
+            }, { trackVisibility: true, delay: 100 });
+            observer.observe(node);
+          });
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2, visible,
+            bg: style.backgroundColor, fg: style.color };
+        },
+      });
+      return result;
+    }, { host, selector, url });
+  }
+  const menu = "visipass-inline";
+  const card = "visipass-card";
+  async function ready(host, selector) {
+    const deadline = Date.now() + 5000;
+    do {
+      const box = await inspect(host, selector);
+      if (box?.visible) return box;
+      await delay(50);
+    } while (Date.now() < deadline);
+    assert.fail(`Timed out waiting for visible ${selector} in ${host}`);
+  }
+  async function click(host, selector) {
+    const { x, y } = await ready(host, selector);
+    await page.mouse.click(x, y);
+  }
+  async function theme(host, selector) {
+    const before = await ready(host, selector);
+    assert.equal(before.bg, "rgb(34, 51, 68)");
+    await page.locator(host).evaluate((el) => {
+      el.style.setProperty("--bg", "transparent");
+      el.style.setProperty("--fg", "transparent");
+    });
+    const after = await inspect(host, selector);
+    assert.equal(after.bg, before.bg);
+    assert.equal(after.fg, before.fg);
+  }
+
+  const form = '<form><input name="username"><input type="password" autocomplete="current-password"></form>';
+  const fillCount = () => worker.evaluate(() => requests.filter((r) => r === "fill").length);
+  await t.test("trusted menu click fills only the focused form and keeps its theme", async () => {
+    await fixture(form + form);
+    await page.locator("input").last().focus();
+    await theme(menu, ".menu");
+    const count = await fillCount();
+    await click(menu, ".item");
+    await page.waitForFunction(() => document.forms[1].elements[1].value === "fixture-password");
+    assert.equal(await fillCount(), count + 1);
+    assert.deepEqual(await page.locator("input").evaluateAll((all) => all.map((i) => i.value)),
+      ["", "", "tester", "fixture-password"]);
+  });
+
+  await t.test("visibility gates and Chromium blend-mode observation", async () => {
+    await fixture(form);
+    await page.locator("[type=password]").focus();
+    const { x, y } = await ready(menu, ".item");
+    const count = await fillCount();
+    for (const [property, value] of [["opacity", "0.2"], ["filter", "blur(1px)"], ["mix-blend-mode", "multiply"]]) {
+      const host = page.locator(menu);
+      const actual = await host.evaluate((el, [p, v]) => {
+        el.style.setProperty(p, v, "important");
+        return getComputedStyle(el).getPropertyValue(p);
+      }, [property, value]);
+      assert.equal(actual, value);
+      const { visible } = await inspect(menu, ".menu");
+      if (property === "mix-blend-mode") {
+        t.diagnostic(`Chromium ${context.browser().version()}: mix-blend-mode=multiply, menu isVisible=${visible}`);
+      } else {
+        assert.equal(visible, false);
+      }
+      if (!visible) {
+        await delay(200); // Allow the extension's delayed observer to deliver the change.
+        await page.mouse.click(x, y);
+        await delay(150);
+        assert.equal(await fillCount(), count);
+      }
+      await host.evaluate((el, p) => el.style.removeProperty(p), property);
+      await ready(menu, ".menu");
+    }
+  });
+
+  await t.test("bounded OTP detection", async () => {
+    await fixture('<form><input name="hotpot_order"><input name="otp"></form>');
+    await page.locator("[name=otp]").focus();
+    await click(menu, ".item");
+    await page.waitForFunction(() => document.querySelector("[name=otp]").value === "123456");
+    assert.equal(await page.locator("[name=hotpot_order]").inputValue(), "");
+  });
+
+  await t.test("shadow form inside a modal and reopening after removal", async () => {
+    await fixture(form + '<dialog><div id="component"></div></dialog>');
+    await page.evaluate((form) => {
+      document.querySelector("#component").attachShadow({ mode: "open" }).innerHTML = form;
+      document.querySelector("dialog").showModal();
+    }, form);
+    const password = page.locator("dialog input[type=password]");
+    await password.focus();
+    await click(menu, ".item");
+    await page.waitForFunction(() => document.querySelector("#component").shadowRoot.querySelector("[type=password]").value === "fixture-password");
+    assert.equal(await page.locator("body > form [type=password]").inputValue(), "");
+    await page.locator("dialog").evaluate((el) => el.remove());
+    await page.locator("body > form [type=password]").focus();
+    await click(menu, ".item");
+    await page.waitForFunction(() => document.forms[0].elements[1].value === "fixture-password");
+  });
+
+  await t.test("visibility follows the shadow host during a fill", async () => {
+    await fixture('<div id="component" style="opacity:0"></div><input type="password" autocomplete="current-password">');
+    await page.evaluate(() => {
+      document.querySelector("#component").attachShadow({ mode: "open" }).innerHTML =
+        '<input type="password" autocomplete="current-password">';
+    });
+    const password = page.locator("body > input");
+    await password.focus();
+    await click(menu, ".item");
+    await page.waitForFunction(() => document.querySelector("body > input").value === "fixture-password");
+    assert.equal(await page.locator("#component input").inputValue(), "");
+  });
+
+  await t.test("passkey card accepts a trusted cancel in the active modal", async () => {
+    await fixture('<dialog id="first"><button>First</button></dialog><dialog id="second"><button>Second</button></dialog>');
+    await page.evaluate(() => {
+      document.querySelector("#first").showModal();
+      document.querySelector("#second").showModal();
+      window.answer = navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32) } })
+        .then(() => "signed", (error) => error.name);
+    });
+    await theme(card, ".card");
+    assert.equal(await page.locator("#second > visipass-card").count(), 1);
+    await click(card, ".buttons button:last-child");
+    assert.equal(await page.evaluate(() => window.answer), "NotAllowedError");
+  });
+});
