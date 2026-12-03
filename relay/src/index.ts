@@ -204,12 +204,16 @@ export class Tunnel extends DurableObject<Env> {
         },
         body: NOTIFICATION,
       }).catch(() => null);
-      if (!sent || sent.status !== 400) return;
-      const reason = await sent
-        .json<{ reason?: string }>()
-        .then((r) => r.reason)
-        .catch(() => undefined);
-      if (reason !== "BadDeviceToken") return;
+      const reason =
+        sent && sent.status !== 200
+          ? await sent
+              .json<{ reason?: string }>()
+              .then((r) => r.reason)
+              .catch(() => undefined)
+          : undefined;
+      // Apple's answer, never the token: what a failed notification needs.
+      console.log(`push ${host}: ${sent?.status ?? "unreachable"}${reason ? ` ${reason}` : ""}`);
+      if (sent?.status !== 400 || reason !== "BadDeviceToken") return;
     }
   }
 }
