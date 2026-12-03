@@ -151,6 +151,8 @@ struct SoftPhone {
     kem: <Kem as hpke::Kem>::PrivateKey,
     n_p: [u8; 32],
     name: String,
+    /// The APNs token it reveals; empty with notifications off.
+    push_token: Vec<u8>,
 }
 
 impl SoftPhone {
@@ -160,6 +162,15 @@ impl SoftPhone {
             kem: Kem::derive_keypair(&vp_crypto::random::<32>()).0,
             n_p: vp_crypto::random(),
             name: name.into(),
+            push_token: vec![],
+        }
+    }
+
+    /// The same app on the same phone pairing again: new keys, its token.
+    fn with_token(name: &str, push_token: &[u8]) -> Self {
+        Self {
+            push_token: push_token.to_vec(),
+            ..Self::new(name)
         }
     }
 
@@ -198,7 +209,7 @@ impl SoftPhone {
             sign_p: self.sign_p(),
             kem_p: self.kem_p(),
             n_p: self.n_p,
-            push_token: vec![],
+            push_token: self.push_token.clone(),
         }
     }
 
@@ -328,15 +339,19 @@ async fn setup() -> Setup {
 
 /// A phone paired through the real flow.
 async fn paired(s: &Setup, name: &str) -> (SoftPhone, Invite) {
+    paired_phone(s, SoftPhone::new(name)).await.0
+}
+
+/// `phone` paired through the real flow; also the names it replaced.
+async fn paired_phone(s: &Setup, phone: SoftPhone) -> ((SoftPhone, Invite), Vec<String>) {
     let invite = s
         .phones
         .open_window("https://desk.tail1234.ts.net".into(), "desk".into());
-    let phone = SoftPhone::new(name);
     let shown = phone.pair(s.port, &invite).await;
     let (revealed, code) = s.phones.revealed(&invite.pairing_id).await.unwrap();
     assert_eq!(code, shown);
-    s.phones.keep(&invite.pairing_id, &revealed).unwrap();
-    (phone, invite)
+    let replaced = s.phones.keep(&invite.pairing_id, &revealed).unwrap();
+    ((phone, invite), replaced)
 }
 
 fn prompt() -> Prompt {
@@ -397,6 +412,32 @@ async fn pairing_records_the_phone_sealed_in_the_vault() {
     )
     .await;
     assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn pairing_the_same_phone_again_replaces_its_earlier_pairing() {
+    let s = setup().await;
+    let ((_, first), replaced) = paired_phone(&s, SoftPhone::with_token("iPhone", b"apns-1")).await;
+    assert!(replaced.is_empty());
+    // Another phone, and one with notifications off: never the same phone.
+    paired_phone(&s, SoftPhone::with_token("iPhone", b"apns-2")).await;
+    paired_phone(&s, SoftPhone::new("iPhone")).await;
+    assert_eq!(s.phones.pairings().unwrap().unwrap().len(), 3);
+    // The same app again: new keys, its token. The earlier pairing goes.
+    let ((_, again), replaced) = paired_phone(&s, SoftPhone::with_token("iPhone", b"apns-1")).await;
+    assert_eq!(replaced, vec!["iPhone".to_string()]);
+    let ids: Vec<_> = s
+        .phones
+        .pairings()
+        .unwrap()
+        .unwrap()
+        .iter()
+        .map(|p| p.pairing_id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert!(ids.contains(&again.pairing_id) && !ids.contains(&first.pairing_id));
+    let path = format!("/v1/pending/{}", vp_daemon::phones::hex(&first.pairing_id));
+    assert_eq!(http(s.port, "GET", &path, &[]).await.0, 404);
 }
 
 #[tokio::test]
@@ -1046,6 +1087,34 @@ async fn only_the_paired_phone_sets_its_push_token() {
         404
     );
     assert_eq!(http(s.port, "POST", "/v1/push", b"junk").await.0, 400);
+}
+
+#[tokio::test]
+async fn the_same_phones_token_unpairs_its_earlier_pairing() {
+    // Today's app reveals no token and sends it after pairing.
+    let s = setup().await;
+    let (phone, first) = paired(&s, "iPhone").await;
+    let send = |phone: &SoftPhone, invite: &Invite, token: [u8; 32]| {
+        let body = phone.push_token(invite, &token);
+        let port = s.port;
+        async move { http(port, "POST", "/v1/push", &body).await.0 }
+    };
+    assert_eq!(send(&phone, &first, [7; 32]).await, 200);
+    let (other, other_invite) = paired(&s, "iPad").await;
+    assert_eq!(send(&other, &other_invite, [8; 32]).await, 200);
+    let (again, second) = paired(&s, "iPhone").await;
+    assert_eq!(s.phones.pairings().unwrap().unwrap().len(), 3);
+    assert_eq!(send(&again, &second, [7; 32]).await, 200);
+    let ids: Vec<_> = s
+        .phones
+        .pairings()
+        .unwrap()
+        .unwrap()
+        .iter()
+        .map(|p| p.pairing_id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&second.pairing_id) && ids.contains(&other_invite.pairing_id));
 }
 
 // ---- Unlocking from the phone ------------------------------------------------------

@@ -1338,10 +1338,22 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
             self.approver.show_page(&page).await?;
             let (phone, code) = phones.revealed(&invite.pairing_id).await?;
             let name = vp_core::ipc::clean_text(&phone.name, false, 64);
+            let mut details = vec![("Code on the phone".into(), code.clone())];
+            // Pairing the same phone again replaces it: say so before the yes.
+            for old in phones.replaced_by(&phone)? {
+                details.push((
+                    "Replaces".into(),
+                    format!(
+                        "{}, paired {}",
+                        vp_core::ipc::clean_text(&old.name, false, 64),
+                        &vp_core::time::rfc3339(old.created)[..10]
+                    ),
+                ));
+            }
             let prompt = Prompt {
                 who: "VisiPass".into(),
                 action: format!("pair the phone \"{name}\" to approve requests"),
-                details: vec![("Code on the phone".into(), code.clone())],
+                details,
                 secrets: vec![],
                 purpose: None,
                 timeout_secs: approval::TIMEOUT.as_secs(),
@@ -1357,8 +1369,8 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
             if decision == Decision::Deny {
                 return Err(Failure::new("Pairing was cancelled"));
             }
-            phones.keep(&invite.pairing_id, &phone)?;
-            Ok(if via_relay {
+            let replaced = phones.keep(&invite.pairing_id, &phone)?;
+            let mut result = if via_relay {
                 json!({
                     "paired": name,
                     "endpoint": endpoint,
@@ -1371,7 +1383,11 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                     "serve": format!("tailscale serve --bg http://127.0.0.1:{port}"),
                     "next": "Your phone is asked alongside this computer from now on. Tailscale must be running on the phone, and `serve` on this computer",
                 })
-            })
+            };
+            if !replaced.is_empty() {
+                result["replaced"] = json!(replaced);
+            }
+            Ok(result)
         }
         .await;
         if result.is_err() {

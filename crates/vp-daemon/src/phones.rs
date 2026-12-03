@@ -591,7 +591,39 @@ impl Phones {
     }
 
     /// Records the pairing the person confirmed, sealed in the vault.
-    pub fn keep(&self, pairing_id: &PairingId, phone: &Phone) -> Result<(), Failure> {
+    /// The pairings `phone` replaces: earlier pairings of the same app on the
+    /// same phone, known by the notification token Apple gives that install.
+    /// Its keys are new each time, so they cannot tell; without a token
+    /// (notifications off) nothing is replaced.
+    pub fn replaced_by(&self, phone: &Phone) -> Result<Vec<vp_phone::Pairing>, Failure> {
+        self.pairings()?;
+        Ok(self.replaced_by_token(&phone.push_token))
+    }
+
+    fn replaced_by_token(&self, token: &[u8]) -> Vec<vp_phone::Pairing> {
+        if token.is_empty() {
+            return Vec::new();
+        }
+        self.pairings()
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p.push_token == token)
+            .collect()
+    }
+
+    /// Unpairs one pairing, best effort, and withdraws what waits for it.
+    fn forget(&self, pairing_id: &PairingId) {
+        let _ = self.store.set_phone(pairing_id, None);
+        self.state()
+            .pending
+            .retain(|_, p| p.pairing.pairing_id != *pairing_id);
+    }
+
+    /// Records the phone revealed in the open window, and unpairs the
+    /// pairings it replaces (`replaced_by`). Returns their names.
+    pub fn keep(&self, pairing_id: &PairingId, phone: &Phone) -> Result<Vec<String>, Failure> {
         let key = {
             let state = self.state();
             let window = state
@@ -611,9 +643,13 @@ impl Phones {
             push_token: phone.push_token.clone(),
             created: now(),
         };
+        let replaced = self.replaced_by(phone)?;
         self.store.set_phone(pairing_id, Some(&record.encode()))?;
+        for old in &replaced {
+            self.forget(&old.pairing_id);
+        }
         self.close_window();
-        Ok(())
+        Ok(replaced.into_iter().map(|p| p.name).collect())
     }
 
     /// The window a pairing message is for, if it is open, counting the attempt.
@@ -1123,6 +1159,13 @@ impl Phones {
                 .is_err()
             {
                 return refuse(500, "VisiPass could not keep the push token");
+            }
+            // The same app on the same phone, paired earlier: pairing again
+            // made new keys, so only now, with its token, is it known.
+            for old in self.replaced_by_token(&pairing.push_token) {
+                if old.pairing_id != pairing.pairing_id && old.created <= pairing.created {
+                    self.forget(&old.pairing_id);
+                }
             }
         }
         (200, Vec::new())
