@@ -1,11 +1,11 @@
 //! `vp mcp`: VisiPass as an MCP server over stdio (JSON-RPC 2.0, one message
 //! per line).
 //!
-//! The tools find, inventory, audit, request, write and check env files, and
-//! show grants and the log. None of them returns a secret value, and there is
-//! deliberately no tool that reads or runs with one: agents use `vp run` /
-//! `vp env run` in the shell for that, where the human sees the command in the
-//! approval prompt.
+//! The tools find, inventory, audit, request secrets, create vaults, write and
+//! check env files, and show grants and the log. None of them returns a secret
+//! value, and there is deliberately no tool that reads or runs with one: agents
+//! use `vp run` / `vp env run` in the shell for that, where the human sees the
+//! command in the approval prompt.
 
 use crate::{ImportOptions, client, env_import};
 use serde_json::{Value, json};
@@ -52,7 +52,7 @@ fn tools() -> Value {
         },
         {
             "name": "request_secret",
-            "description": "Ask the human to paste a secret that does not exist yet (e.g. a new API key). They see a VisiPass window; you get back only the reference.",
+            "description": "Ask the human to paste a secret that does not exist yet (e.g. a new API key). They see a VisiPass window; you get back only the reference. With fields: one item holding several named values, new or existing (found by title in the vault); the human pastes each in its own window and you get a reference per field. A field the item already has is refused unless replace is true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -60,9 +60,23 @@ fn tools() -> Value {
                     "vault": { "type": "string", "description": "Destination vault; ask the human if unsure" },
                     "purpose": { "type": "string", "description": "Why you need it; shown to the human" },
                     "url": { "type": "string" },
-                    "notes": { "type": "string" }
+                    "notes": { "type": "string" },
+                    "fields": { "type": "array", "items": { "type": "string" }, "description": "Field names, e.g. [\"SES_ACCESS_KEY_ID\", \"SES_SECRET_ACCESS_KEY\"]; at most 20" },
+                    "replace": { "type": "boolean", "description": "With fields: allow replacing a field the item already has (the human is told)" }
                 },
                 "required": ["title", "vault", "purpose"]
+            }
+        },
+        {
+            "name": "create_vault",
+            "description": "Create an empty vault. The human approves in a VisiPass window. Refused if a vault already has that name (any case): use that one.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "The vault's name, e.g. \"VisiCasts\"" },
+                    "purpose": { "type": "string", "description": "Why you need it; shown to the human" }
+                },
+                "required": ["name", "purpose"]
             }
         },
         {
@@ -145,6 +159,25 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, Failure> {
         }
         "inventory" => client::call(Request::Inventory { scope: scope() }),
         "audit" => client::call(Request::Audit { scope: scope() }),
+        "request_secret" if args.get("fields").is_some_and(|f| f.is_array()) => {
+            let fields: Vec<String> = args["fields"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect();
+            client::call(Request::RequestFields {
+                item: required(args, "title")?,
+                vault: required(args, "vault")?,
+                fields,
+                replace: args
+                    .get("replace")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                purpose: text(args, "purpose"),
+            })
+        }
         "request_secret" => client::call(Request::RequestSecret {
             destination: Destination {
                 title: required(args, "title")?,
@@ -153,6 +186,10 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, Failure> {
                 url: text(args, "url"),
                 notes: text(args, "notes"),
             },
+            purpose: text(args, "purpose"),
+        }),
+        "create_vault" => client::call(Request::CreateVault {
+            name: required(args, "name")?,
             purpose: text(args, "purpose"),
         }),
         "env_write" => {
