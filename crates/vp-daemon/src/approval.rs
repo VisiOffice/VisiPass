@@ -798,6 +798,7 @@ mod tests {
                 title: String::new(),
                 vault: String::new(),
                 mode,
+                field: None,
             }),
             every_time: false,
         };
