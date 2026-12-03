@@ -21,7 +21,7 @@ test("unpacked VisiPass extension", async (t) => {
   manifest.background.service_worker = "test-worker.js";
   await writeFile(manifestFile, JSON.stringify(manifest));
   await cp(new URL("fake-host.js", import.meta.url), join(extension, "fake-host.js"));
-  await writeFile(join(extension, "test-worker.js"), 'import "./fake-host.js";\nimport "./background.js";\n');
+  await writeFile(join(extension, "test-worker.js"), 'import "./fake-host.js";\nimport "./background.js";\nimport { fill } from "./native.js";\nglobalThis.testFill = fill;\n');
 
   context = await chromium.launchPersistentContext(join(dir, "profile"), {
     channel: "chromium",
@@ -171,6 +171,71 @@ test("unpacked VisiPass extension", async (t) => {
     await click(menu, ".item");
     await page.waitForFunction(() => document.querySelector("body > input").value === "fixture-password");
     assert.equal(await page.locator("#component input").inputValue(), "");
+  });
+
+  await t.test("toolbar fill from a search form finds a login below the fold", async () => {
+    await fixture('<form><input type="search"></form><div style="height:150vh"></div>' + form);
+    await page.locator("[type=search]").focus();
+    assert.ok(await page.locator("[type=password]").evaluate((el) => el.getBoundingClientRect().top > innerHeight));
+    const result = await worker.evaluate(async (url) => {
+      const [tab] = await chrome.tabs.query({ url });
+      return testFill(tab, { id: "test", vault: "fixture" });
+    }, url);
+    assert.equal(result.filled, 2);
+    assert.deepEqual(await page.locator("input").evaluateAll((inputs) => inputs.map((i) => i.value)),
+      ["", "tester", "fixture-password"]);
+  });
+
+  await t.test("sibling field components fill together and emit input to the form", async () => {
+    await fixture(form + '<form id="components"><x-user></x-user><x-password></x-password></form>');
+    await page.evaluate(() => {
+      document.querySelector("x-user").attachShadow({ mode: "open" }).innerHTML = '<input type="email">';
+      document.querySelector("x-password").attachShadow({ mode: "open" }).innerHTML = '<input type="password">';
+      window.edited = [];
+      document.querySelector("#components").addEventListener("input", (e) => window.edited.push(e.target.localName));
+    });
+    await page.locator("x-password input").focus();
+    await click(menu, ".item");
+    await page.waitForFunction(() => window.edited.length === 2);
+    assert.equal(await page.locator("x-user input").inputValue(), "tester");
+    assert.equal(await page.locator("x-password input").inputValue(), "fixture-password");
+    assert.deepEqual(await page.evaluate(() => window.edited.sort()), ["x-password", "x-user"]);
+    assert.equal(await page.locator("body > form").first().locator("[type=password]").inputValue(), "");
+  });
+
+  await t.test("explicit form ownership is preserved alongside shadow fields", async () => {
+    await fixture('<input type="email" form="login"><form id="login">' +
+      '<input type="email" form="other"><x-password></x-password></form><form id="other"></form>');
+    await page.locator("x-password").evaluate((host) => {
+      host.attachShadow({ mode: "open" }).innerHTML = '<input type="password">';
+    });
+    await page.locator("x-password input").focus();
+    await click(menu, ".item");
+    await page.waitForFunction(() => document.querySelector("x-password").shadowRoot.querySelector("input").value === "fixture-password");
+    assert.equal(await page.locator("[form=login]").inputValue(), "tester");
+    assert.equal(await page.locator("[form=other]").inputValue(), "");
+  });
+
+  await t.test("generation and submission use the whole scrollable form", async () => {
+    await fixture('<form onsubmit="event.preventDefault()"><input name="username" value="initial-name">' +
+      '<input autocomplete="new-password" type="password"><div style="height:150vh"></div>' +
+      '<x-confirm></x-confirm><button>Submit</button></form>');
+    await page.locator("x-confirm").evaluate((host) => {
+      host.attachShadow({ mode: "open" }).innerHTML = '<input type="password" autocomplete="new-password">';
+    });
+    await page.locator("form > [type=password]").focus();
+    await click(menu, ".item");
+    await page.waitForFunction(() => document.querySelector("x-confirm").shadowRoot.querySelector("input").value === "fixture-generated");
+    await page.locator("[name=username]").fill("submitted-name");
+    await page.locator("button").click();
+    assert.ok(await page.locator("[name=username]").evaluate((el) => el.getBoundingClientRect().bottom < 0));
+    await ready(card, ".card");
+    // The generated login is completed asynchronously on submit.
+    const deadline = Date.now() + 5000;
+    while (await worker.evaluate(() => globalThis.lastSavedUsername) !== "submitted-name") {
+      assert.ok(Date.now() < deadline, "the save request should include the scrolled-away username");
+      await delay(50);
+    }
   });
 
   await t.test("passkey card accepts a trusted cancel in the active modal", async () => {

@@ -2,8 +2,12 @@
 globalThis.requests = [];
 chrome.runtime.sendNativeMessage = (_host, message, reply) => {
   requests.push(message.type);
+  if (message.type === "save") globalThis.lastSavedUsername = message.username;
   const login = { title: "Fixture", username: "tester", id: "test", vault: "fixture" };
   const responses = {
+    generate: { password: "fixture-generated" },
+    vaults: { vaults: [{ id: "fixture", name: "Fixture" }] },
+    save: { id: "test", vault: "fixture", vaultName: "Fixture", title: "Fixture" },
     match: { logins: [login] },
     theme: { background: "#223344", foreground: "#ddeeff" },
     fill: { username: "tester", password: "fixture-password", totp: "123456" },

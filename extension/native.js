@@ -25,15 +25,16 @@ export function ask(message) {
 // away while the approval was open.
 export function fillPage(origin, username, password, totp) {
   if (location.origin !== origin) return 0;
-  const { shown, inputsIn, deepActiveElement, scopeOf, isOtpField, setValue } = globalThis.visipassFields;
+  const { shown, inputsIn, deepActiveElement, scopeOf, isLoginField, isOtpField, setValue } = globalThis.visipassFields;
   const active = deepActiveElement();
-  const scope = active?.form || (active instanceof HTMLInputElement ? scopeOf(active) : document);
-  // Form ownership also covers controls outside the form with a form attribute.
-  const candidates = scope instanceof HTMLFormElement
-    ? Array.from(scope.elements).filter((el) => el instanceof HTMLInputElement)
-    : inputsIn(scope);
-  const inputs = candidates.filter(shown);
+  const scope = isLoginField(active) || isOtpField(active) ? scopeOf(active) : document;
+  let inputs = inputsIn(scope).filter(shown);
   const password_field = inputs.find((i) => i.type === "password");
+  // When discovery starts at the document, pair the username with the form
+  // containing the chosen password, even if another form precedes it.
+  if (password_field && scope === document && scopeOf(password_field) !== document) {
+    inputs = inputsIn(scopeOf(password_field)).filter(shown);
+  }
   const textual = (i) => ["text", "email", "tel", ""].includes(i.type);
   let user_field = null;
   if (password_field) {

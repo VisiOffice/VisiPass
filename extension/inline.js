@@ -83,12 +83,12 @@
     });
 
   const { hintOf, scopeOf, isOtpField, isNewPassword, isLoginField, setValue, shown,
-    composedParent, deepActiveElement } = globalThis.visipassFields;
+    composedParent, deepActiveElement, inputsIn } = globalThis.visipassFields;
 
   // The username that goes with a password field: the nearest textual field
   // before it that looks like one.
   function usernameFor(passwordField) {
-    const inputs = [...scopeOf(passwordField).querySelectorAll("input")].filter(shown);
+    const inputs = inputsIn(scopeOf(passwordField)).filter(shown);
     const at = inputs.indexOf(passwordField);
     const before = (at < 0 ? inputs : inputs.slice(0, at)).reverse();
     const textual = (i) => ["text", "email", "tel", ""].includes(i.type) && i.value && !isOtpField(i);
@@ -432,7 +432,7 @@
     renderMenu("Saving the new password in VisiPass…");
     try {
       const { vaultName } = await send({ kind: "page-use-generated", password, username: usernameFor(field) });
-      const fields = [...scopeOf(field).querySelectorAll("input[type=password]")].filter(shown);
+      const fields = inputsIn(scopeOf(field)).filter((i) => i.type === "password" && shown(i));
       for (const f of fields.slice(Math.max(0, fields.indexOf(field)))) setValue(f, password);
       dismissed.add(field);
       suggestion = null;
@@ -537,12 +537,11 @@
   // A form with a password was submitted. Only real input counts: a page
   // cannot submit for you to get a card shown.
   let lastSent = "";
-  function capture(scope) {
-    if (!scope) return;
-    const passwords = [...scope.querySelectorAll("input[type=password]")].filter((f) => f.value && shown(f));
+  function capture(inputs) {
+    const passwords = inputs.filter((f) => f.type === "password" && f.value && shown(f));
     if (!passwords.length) {
       // The username step of a two-page login: remember it for the password page.
-      const user = [...scope.querySelectorAll("input")].find(
+      const user = inputs.find(
         (i) => shown(i) && i.value && (i.type === "email" || /username|email/i.test(i.autocomplete)),
       );
       if (user) send({ kind: "page-username", username: user.value.trim() }).catch(() => {});
@@ -562,14 +561,14 @@
     send({ kind: "page-submitted", username, password }).catch(() => {});
   }
 
-  document.addEventListener("submit", (e) => e.isTrusted && capture(e.target), true);
+  document.addEventListener("submit", (e) => e.isTrusted && capture(inputsIn(e.target)), true);
   document.addEventListener(
     "keydown",
     (e) => {
       if (!e.isTrusted || e.key !== "Enter" || menuOpen) return;
       const target = e.composedPath()[0];
       if (target instanceof HTMLInputElement && (target.type === "password" || isLoginField(target))) {
-        capture(scopeOf(target));
+        capture(inputsIn(scopeOf(target)));
       }
     },
     true,
@@ -581,8 +580,8 @@
       if (!e.isTrusted || (host && path.includes(host)) || (card && path.includes(card))) return;
       const button = path.find((n) => n instanceof Element && n.matches("button, input[type=submit], input[type=button], [role=button]"));
       if (!button) return;
-      const scope = scopeOf(button);
-      if (scope.querySelector("input[type=password], input[type=email]")) capture(scope);
+      const inputs = inputsIn(scopeOf(button));
+      if (inputs.some((i) => i.type === "password" || i.type === "email")) capture(inputs);
     },
     true,
   );
