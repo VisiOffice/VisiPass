@@ -28,6 +28,7 @@ use crate::grants::Decision;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -95,6 +96,11 @@ impl<U: vp_native::Unlock> PairingStore for vp_native::NativeBackend<U> {
         Box::pin(vp_native::NativeBackend::unlock(self))
     }
 }
+
+/// Someone at the computer answers its window within this; only a question
+/// still open after it notifies the phones, so answering a run of approvals at
+/// the desk does not buzz the phone for each. The phones can answer at once.
+pub const NOTIFY_AFTER: Duration = Duration::from_secs(20);
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -344,6 +350,9 @@ pub struct Phones {
     changed: Notify,
     /// The port, once listening.
     listening: tokio::sync::Mutex<Option<u16>>,
+    /// How long an approval waits at the computer before the phones are
+    /// notified, in milliseconds (`NOTIFY_AFTER`; shorter in tests).
+    notify_after_ms: AtomicU64,
 }
 
 /// An HTTP response: status and body.
@@ -370,6 +379,7 @@ impl Phones {
             state: Mutex::default(),
             changed: Notify::new(),
             listening: tokio::sync::Mutex::new(None),
+            notify_after_ms: AtomicU64::new(NOTIFY_AFTER.as_millis() as u64),
         })
     }
 
@@ -800,14 +810,32 @@ impl Phones {
             );
         }
         drop(state);
-        if !ids.is_empty() {
-            self.notify(&notified);
+        if ids.is_empty() {
+            return None;
         }
-        (!ids.is_empty()).then(|| Posted {
+        let wake = Wake {
+            phones: self.clone(),
+            ids: ids.clone(),
+            tokens: notified,
+            sent: Arc::new(AtomicBool::new(false)),
+        };
+        wake.clone().later(self.notify_after());
+        Some(Posted {
             phones: self.clone(),
             ids,
             receiver: Some(receiver),
+            wake: Some(wake),
         })
+    }
+
+    /// Notifies after `after` instead of `NOTIFY_AFTER` (tests).
+    pub fn set_notify_after(&self, after: Duration) {
+        self.notify_after_ms
+            .store(after.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn notify_after(&self) -> Duration {
+        Duration::from_millis(self.notify_after_ms.load(Ordering::Relaxed))
     }
 
     // ---- Unlocking -----------------------------------------------------------
@@ -984,6 +1012,7 @@ impl Phones {
             phones: self.clone(),
             ids,
             receiver: Some(receiver),
+            wake: None,
         })
     }
 
@@ -1177,6 +1206,39 @@ struct Posted {
     phones: Arc<Phones>,
     ids: Vec<RequestId>,
     receiver: Option<oneshot::Receiver<PhoneAnswer>>,
+    /// The notification still to send; `None` once sent (unlocks send at once).
+    wake: Option<Wake>,
+}
+
+/// One question's notification to the phones, sent once: after
+/// `NOTIFY_AFTER` if it is still open, or at once when the computer cannot ask.
+#[derive(Clone)]
+struct Wake {
+    phones: Arc<Phones>,
+    ids: Vec<RequestId>,
+    tokens: Vec<Vec<u8>>,
+    sent: Arc<AtomicBool>,
+}
+
+impl Wake {
+    fn now(&self) {
+        if !self.tokens.is_empty() && !self.sent.swap(true, Ordering::SeqCst) {
+            self.phones.notify(&self.tokens);
+        }
+    }
+
+    fn later(self, after: Duration) {
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            let open = {
+                let state = self.phones.state();
+                self.ids.iter().any(|id| state.pending.contains_key(id))
+            };
+            if open {
+                self.now();
+            }
+        });
+    }
 }
 
 impl Posted {
@@ -1322,6 +1384,7 @@ impl<A: Approver> Approver for WithPhones<A> {
         let Some(mut posted) = self.phones.post(prompt, Kind::Approve) else {
             return self.desktop.ask(prompt).await;
         };
+        let wake = posted.wake.clone();
         let desktop = self.desktop.ask(prompt);
         let phone = posted.answer();
         tokio::pin!(desktop, phone);
@@ -1332,8 +1395,12 @@ impl<A: Approver> Approver for WithPhones<A> {
                 // phones' answer drops the window, which closes it.
                 result = &mut desktop, if failed.is_none() => match result {
                     Ok(decision) => return Ok(decision),
-                    // No desktop to ask (an SSH-only machine): the phones still can.
-                    Err(e) => failed = Some(e),
+                    // No desktop to ask (an SSH-only machine): the phones
+                    // still can, and are told now.
+                    Err(e) => {
+                        wake.iter().for_each(Wake::now);
+                        failed = Some(e);
+                    }
                 },
                 answer = &mut phone => return match (answer, failed) {
                     (Some(answer), _) => Ok(decision(answer.choice)),
@@ -1367,6 +1434,7 @@ impl<A: Approver> Approver for WithPhones<A> {
         else {
             return self.desktop.paste(prompt).await;
         };
+        let wake = posted.wake.clone();
         let desktop = self.desktop.paste(prompt);
         let phone = posted.answer();
         tokio::pin!(desktop, phone);
@@ -1375,7 +1443,10 @@ impl<A: Approver> Approver for WithPhones<A> {
             tokio::select! {
                 result = &mut desktop, if failed.is_none() => match result {
                     Ok(value) => return Ok(value),
-                    Err(e) => failed = Some(e),
+                    Err(e) => {
+                        wake.iter().for_each(Wake::now);
+                        failed = Some(e);
+                    }
                 },
                 answer = &mut phone => return match (answer, failed) {
                     (Some(answer), _) => Ok(answer.value.filter(|_| answer.choice != Choice::Deny)),

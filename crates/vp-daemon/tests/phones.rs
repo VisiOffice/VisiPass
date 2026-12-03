@@ -877,6 +877,18 @@ impl Connected {
         }
     }
 
+    /// Whether visipassd sends nothing but pings for `wait`.
+    async fn quiet(&mut self, wait: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            match tokio::time::timeout_at(deadline, self.socket.next()).await {
+                Err(_) => return true,
+                Ok(Some(Ok(Message::Text(text)))) if text.as_str() != "ping" => return false,
+                Ok(_) => {}
+            }
+        }
+    }
+
     async fn frame(&mut self) -> serde_json::Value {
         loop {
             let message = tokio::time::timeout(Duration::from_secs(5), self.socket.next())
@@ -995,7 +1007,9 @@ async fn a_phone_pairs_and_answers_through_the_relay() {
         token.to_vec()
     );
 
-    // A request: the relay is asked to notify that token, and nothing else.
+    // A request nobody answers at the computer: after the wait, the relay is
+    // asked to notify that token, and nothing else.
+    phones.set_notify_after(Duration::from_millis(200));
     let desktop = Desktop::new(Desk::Never);
     let approver = WithPhones {
         desktop,
@@ -1029,6 +1043,25 @@ async fn a_phone_pairs_and_answers_through_the_relay() {
     let (decision, by) = asking.await.unwrap();
     assert_eq!(decision.unwrap(), Decision::Once);
     assert_eq!(by.as_deref(), Some("iPhone"));
+
+    // Answered at the computer within the wait: the phone is not notified.
+    let at_desk = WithPhones {
+        desktop: Desktop::new(Desk::After(Duration::from_millis(50), Decision::Once)),
+        phones: phones.clone(),
+    };
+    assert_eq!(at_desk.ask(&prompt()).await.unwrap(), Decision::Once);
+    assert!(relay.quiet(Duration::from_millis(500)).await);
+
+    // No desktop to ask: the phone is notified at once, not after the wait.
+    phones.set_notify_after(Duration::from_secs(60));
+    let no_desk = WithPhones {
+        desktop: Desktop::new(Desk::Fails),
+        phones: phones.clone(),
+    };
+    let asking = tokio::spawn(async move { no_desk.ask(&prompt()).await });
+    let push = relay.frame().await;
+    assert_eq!(push, serde_json::json!({ "push": "5a".repeat(32) }));
+    asking.abort();
 
     // The relay is held to the same routes as the loopback port.
     assert_eq!(relay.ask("GET", "/", &[]).await.0, 404);
