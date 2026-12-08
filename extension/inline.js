@@ -317,6 +317,12 @@
   function entries() {
     if (options) return optionEntries();
     if (mode === "new") return suggestion ? [{ kind: "generate", password: suggestion }] : [];
+    return loginEntries();
+  }
+
+  // The passkeys and logins the menu lists for this page, with the row that
+  // opens the rest of the site when it is folded away.
+  function loginEntries() {
     const all = logins || [];
     const here = all.filter((login) => login.exact);
     const others = all.length - here.length;
@@ -411,7 +417,8 @@
     mark.title = locked ? "VisiPass is locked: click to unlock" : "VisiPass";
     mark.style.opacity = locked ? "0.55" : "1";
     const count = mark.querySelector(".count");
-    const n = entries().filter((entry) => entry.kind !== "more").length;
+    // What the menu lists, whichever view (⋮ or logins) is showing.
+    const n = loginEntries().filter((entry) => entry.kind !== "more").length;
     count.textContent = !locked && n > 1 ? String(n) : "";
     count.style.display = !locked && n > 1 ? "block" : "none";
   }
