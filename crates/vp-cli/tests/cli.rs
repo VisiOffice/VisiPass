@@ -37,6 +37,7 @@ def item(i, title, value):
             "fields": [{"id": "credential", "type": "CONCEALED", "label": "credential", "value": value,
                         "reference": "op://Dev/" + title + "/credential"}]}
 ITEMS = [item("o", "OpenAI API Key", "__OPENAI__"), item("s", "Stripe API Key", "__STRIPE__")]
+ITEMS[1]["urls"] = [{"href": "https://dashboard.stripe.com", "primary": True}]  # a key saved with a website
 ITEMS.append({"id": "l" * 26, "title": "Stripe Dashboard", "category": "LOGIN", "vault": V, "tags": [],
               "urls": [{"href": "https://dashboard.stripe.com/login", "primary": True}],
               "additional_information": "me@example.com",
@@ -932,6 +933,12 @@ fn browser_lists_logins_for_the_site_and_fills_there_without_asking() {
     let listed = &replies[0]["result"]["logins"];
     assert_eq!(listed[0]["title"], "Stripe Dashboard");
     assert_eq!(listed[0]["exact"], true);
+    assert_eq!(
+        listed.as_array().unwrap().len(),
+        1,
+        "an API key saved for the site is not offered on its sign-in form"
+    );
+    assert_eq!(replies[0]["result"]["site"], "stripe.com");
     assert!(
         !replies[0].to_string().contains(LOGIN),
         "matching never returns values"
