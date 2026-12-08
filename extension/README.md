@@ -2,7 +2,7 @@
 
 Fills logins from VisiPass in Chrome, Chromium and Brave.
 
-- Focus a login field: a VisiPass mark appears in it and a "Log in as…" menu lists the logins saved for this site. Click one, or use ↓/↑ and Enter; Esc dismisses it for that field.
+- Focus a login field: a VisiPass mark appears in it and a "Log in as…" menu lists the logins saved for this site: those saved for this exact host first, and the site's other subdomains behind one "N more on example.com" row. API keys and other items that are not logins are not listed. Click one, or use ↓/↑ and Enter; Esc dismisses it for that field.
 - The inline menu fills the focused form, including forms in open shadow roots. In a modal login dialog, the menu and passkey card open inside the dialog. Their theme is applied inside their closed shadow roots.
 - **⋮** in the menu: **Don't open on this site** (the mark stays; click it to open the menu, choose **Open on this site again**, or undo it in Settings), **Search all logins** (opens the toolbar popup) and **Open VisiPass** (the desktop app).
 - Click the toolbar icon for the same list, or to search every login. Enter or a click fills.

@@ -151,7 +151,7 @@ async function handle(message, sender) {
       const result = await matchFor(sender.url, Boolean(message.unlock));
       // Site icons come from Chrome's favicon cache, which pages cannot read.
       const logins = await Promise.all((result.logins || []).map(async (login) => ({ ...login, icon: await siteIcon(login.host) })));
-      return { logins, locked: Boolean(result.locked), quiet: prefs.quiet, menu: true, suggest: prefs.suggest };
+      return { logins, site: result.site || null, locked: Boolean(result.locked), quiet: prefs.quiet, menu: true, suggest: prefs.suggest };
     }
     // From the inline menu's ⋮: don't open the menu by itself on this site.
     case "page-quiet": {

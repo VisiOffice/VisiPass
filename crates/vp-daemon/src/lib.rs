@@ -2180,8 +2180,11 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                     }));
                 }
                 let listed = self.backend.list(&vp_core::model::Scope::default()).await?;
+                // Only what signs in: an API key or token saved with a website is
+                // not a login, so it is never offered on a sign-in form.
                 let mut scored: Vec<(u32, vp_core::model::ItemSummary)> = listed
                     .into_iter()
+                    .filter(|l| matches!(l.summary.category.as_str(), "LOGIN" | "PASSWORD"))
                     .filter_map(|l| {
                         find::page_match(&url, &l.summary).map(|score| (score, l.summary))
                     })
@@ -2195,7 +2198,11 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                     .take(20)
                     .map(|(score, s)| browser_entry(&s, score == 3))
                     .collect();
-                Ok(json!({ "host": find::page_host(&url), "logins": logins }))
+                Ok(json!({
+                    "host": find::page_host(&url),
+                    "site": find::site_of(&url),
+                    "logins": logins,
+                }))
             }
             Request::BrowserSearch { query } => {
                 let listed = self.backend.list(&vp_core::model::Scope::default()).await?;

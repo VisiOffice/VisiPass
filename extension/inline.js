@@ -102,6 +102,11 @@
   let root = null;
   let field = null;
   let logins = null;
+  // The page's site (`regatlas.app`), and whether the menu shows the logins
+  // saved for its other subdomains, which wait behind one row when any login
+  // is saved for this exact host.
+  let site = null;
+  let expanded = false;
   let locked = false;
   let selected = 0;
   let menuOpen = false;
@@ -283,6 +288,13 @@
       } else if (entry.kind === "generate") {
         text.append(el("div", "title", "Use a strong password"), el("div", "sub secret", entry.password));
         row.append(avatar("password", null, KEY), text);
+      } else if (entry.kind === "more") {
+        const n = entry.count;
+        text.append(
+          el("div", "title", `${n} more on ${site || "this site"}`),
+          el("div", "sub", n === 1 ? "Saved for another subdomain" : "Saved for other subdomains"),
+        );
+        row.append(avatar("more", null, DOTS), text);
       } else {
         const login = entry.login;
         text.append(el("div", "title", login.title), el("div", "sub", login.username || login.host || ""));
@@ -305,7 +317,17 @@
   function entries() {
     if (options) return optionEntries();
     if (mode === "new") return suggestion ? [{ kind: "generate", password: suggestion }] : [];
-    return [...passkeyEntries(), ...(logins || []).map((login) => ({ kind: "login", login }))];
+    const all = logins || [];
+    const here = all.filter((login) => login.exact);
+    const others = all.length - here.length;
+    // Logins for this exact host first; the rest of the site behind one row.
+    // With none saved for this host, the site's logins are the best guess.
+    const listed = !expanded && here.length && others ? here : all;
+    return [
+      ...passkeyEntries(),
+      ...listed.map((login) => ({ kind: "login", login })),
+      ...(listed === here ? [{ kind: "more", count: others }] : []),
+    ];
   }
 
   // The ⋮ menu. Each acts only from a real click or key on the visible menu,
@@ -371,6 +393,8 @@
       const result = await send({ kind: "page-logins", unlock: true });
       locked = Boolean(result.locked);
       logins = result.logins || [];
+      site = result.site || null;
+      expanded = false;
       selected = 0;
       await refreshPasskeys();
       if (!entries().length) return renderMenu("No saved logins for this site.");
@@ -387,7 +411,7 @@
     mark.title = locked ? "VisiPass is locked: click to unlock" : "VisiPass";
     mark.style.opacity = locked ? "0.55" : "1";
     const count = mark.querySelector(".count");
-    const n = logins.length + passkeyEntries().length;
+    const n = entries().filter((entry) => entry.kind !== "more").length;
     count.textContent = !locked && n > 1 ? String(n) : "";
     count.style.display = !locked && n > 1 ? "block" : "none";
   }
@@ -409,6 +433,10 @@
       return;
     }
     if (entry.kind === "generate") return useSuggestion(entry.password);
+    if (entry.kind === "more") {
+      expanded = true;
+      return renderMenu();
+    }
     if (entry.kind === "passkey") return signConditional(entry.passkey);
     const login = entry.login;
     renderMenu("Filling…");
@@ -468,6 +496,8 @@
     if (field !== target) return;
     locked = Boolean(result.locked);
     logins = result.logins || [];
+    site = result.site || null;
+    expanded = false;
     suggestion = mode === "new" ? result.password : null;
     quiet = Boolean(result.quiet);
     if (!locked && !entries().length) return hide();
