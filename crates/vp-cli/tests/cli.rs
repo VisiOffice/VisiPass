@@ -93,6 +93,8 @@ struct Scripted(
     Arc<Mutex<Vec<String>>>,
     /// What the next pastes type, before falling back to NEW_KEY.
     Arc<Mutex<VecDeque<String>>>,
+    /// Every approval prompt shown, in order.
+    Arc<Mutex<Vec<Prompt>>>,
 );
 
 impl Scripted {
@@ -105,7 +107,8 @@ impl Approver for Scripted {
     fn method(&self) -> &'static str {
         "scripted"
     }
-    async fn ask(&self, _prompt: &Prompt) -> Result<Decision, Failure> {
+    async fn ask(&self, prompt: &Prompt) -> Result<Decision, Failure> {
+        self.3.lock().unwrap().push(prompt.clone());
         let mut state = self.0.lock().unwrap();
         state.1 += 1;
         Ok(state.0.pop_front().unwrap_or(Decision::Deny))
@@ -185,6 +188,11 @@ impl World {
         Self::start(decisions, true, true, false)
     }
 
+    /// The fake 1Password, asked by a coding agent.
+    fn agent(decisions: &[Decision]) -> Self {
+        Self::start(decisions, false, false, true)
+    }
+
     /// VisiPass's own vault, asked by a coding agent.
     fn native_agent(decisions: &[Decision]) -> Self {
         Self::start(decisions, true, false, true)
@@ -205,6 +213,7 @@ impl World {
 
         let approver = Scripted(
             Arc::new(Mutex::new((decisions.iter().copied().collect(), 0))),
+            Arc::default(),
             Arc::default(),
             Arc::default(),
         );
@@ -413,6 +422,111 @@ fn run_masks_output_and_a_standing_grant_skips_the_prompt() {
     assert!(text(&other.stderr).contains("denied"));
     assert_eq!(world.approver.asked(), 2);
     world.assert_contained();
+}
+
+/// Starts `vp run` for each reference at once, as an agent session starting
+/// several MCP servers does, and waits for them all.
+fn runs_at_once(world: &World, refs: &[&str]) -> Vec<Output> {
+    let children: Vec<_> = refs
+        .iter()
+        .map(|r| {
+            Command::new(env!("CARGO_BIN_EXE_vp"))
+                .args(["run", "--env", &format!("K={r}"), "--", "true"])
+                .current_dir(world.dir.path())
+                .env("VISIPASS_SOCKET", world.path("vp.sock"))
+                .env("VISIPASS_STATE_DIR", world.path("state"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    children
+        .into_iter()
+        .map(|c| c.wait_with_output().unwrap())
+        .collect()
+}
+
+const OPENAI_REF: &str = "op://Dev/OpenAI API Key/credential";
+const STRIPE_REF: &str = "op://Dev/Stripe API Key/credential";
+const LOGIN_REF: &str = "op://Dev/Stripe Dashboard/password";
+
+#[test]
+fn one_agent_sessions_requests_at_once_share_one_prompt() {
+    let world = World::agent(&[Decision::Task]);
+    let outs = runs_at_once(&world, &[OPENAI_REF, STRIPE_REF, LOGIN_REF]);
+    for out in &outs {
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        clean(out);
+    }
+    assert_eq!(world.approver.asked(), 1, "one prompt for the three");
+    let prompt = world.approver.3.lock().unwrap()[0].clone();
+    assert_eq!(prompt.action, "inject 3 secrets into 3 commands");
+    assert_eq!(prompt.secrets.len(), 3);
+    assert_eq!(
+        prompt
+            .details
+            .iter()
+            .filter(|(l, _)| l.starts_with("Command "))
+            .count(),
+        3,
+        "every command shown: {:?}",
+        prompt.details
+    );
+    // Each got its own grant, covering only its own reference.
+    let grants = json(&world.vp(&["grant", "list"], None));
+    let grants = grants["grants"].as_array().unwrap();
+    assert_eq!(grants.len(), 3);
+    assert!(
+        grants
+            .iter()
+            .all(|g| g["refs"].as_array().unwrap().len() == 1)
+    );
+    // Each request is its own log entry.
+    let log = std::fs::read_to_string(world.path("state/access.log")).unwrap();
+    assert_eq!(
+        log.lines().filter(|l| l.contains("\"run\"")).count(),
+        3,
+        "{log}"
+    );
+    world.assert_contained();
+}
+
+#[test]
+fn denying_a_shared_prompt_denies_every_request_in_it() {
+    let world = World::agent(&[Decision::Deny]);
+    let outs = runs_at_once(&world, &[OPENAI_REF, STRIPE_REF]);
+    for out in &outs {
+        assert!(!out.status.success());
+        assert!(
+            text(&out.stderr).contains("denied"),
+            "{}",
+            text(&out.stderr)
+        );
+    }
+    assert_eq!(world.approver.asked(), 1);
+    assert_eq!(
+        json(&world.vp(&["grant", "list"], None))["grants"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn the_persons_own_commands_are_asked_about_one_at_a_time() {
+    let world = World::new(&[Decision::Once, Decision::Once]);
+    let outs = runs_at_once(&world, &[OPENAI_REF, STRIPE_REF]);
+    for out in &outs {
+        assert!(out.status.success(), "{}", text(&out.stderr));
+    }
+    assert_eq!(
+        world.approver.asked(),
+        2,
+        "no agent session to share a prompt"
+    );
 }
 
 #[test]

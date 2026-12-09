@@ -233,7 +233,13 @@ fn main() {
                     .map_err(|_| ())
                 } else {
                     cx.open_window(
-                        options(overlay, "VisiPass approval", 560., false, cx),
+                        options(
+                            overlay,
+                            "VisiPass approval",
+                            if view::combined(&prompt) { 780. } else { 560. },
+                            false,
+                            cx,
+                        ),
                         move |window, cx| {
                             let view = cx.new(|cx| ApprovalView::new(prompt, theme, overlay, cx));
                             let focus = view.read(cx).focus_handle().clone();

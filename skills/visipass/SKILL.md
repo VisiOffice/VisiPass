@@ -11,6 +11,7 @@ description: Use for any password, API key, token, credential, secret, .env or 1
 
 - Never print, log, summarise or repeat secret values. Pass `op://` references around instead.
 - Batch. One `find` with many queries, one env file with many references: each is one approval.
+- Requests your session makes at the same moment (several `vp run` started together, such as MCP servers) share one approval prompt that lists each; one answer covers them all. Still batch where you can.
 - Add `--purpose "<why>"` to commands that use secrets. The human sees it in the approval prompt.
 - If a request is denied, do not retry it. Ask the human how to proceed.
 - Never retry a write that failed or reported "unverified". Run `vp find` first to check whether it already happened.
