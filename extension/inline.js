@@ -466,13 +466,13 @@
   async function useSuggestion(password) {
     renderMenu("Saving the new password in VisiPass…");
     try {
-      const { vaultName } = await send({ kind: "page-use-generated", password, username: usernameFor(field) });
+      const { vaultName, username, passwordLength } = await send({ kind: "page-use-generated", password, username: usernameFor(field) });
       const fields = inputsIn(scopeOf(field)).filter((i) => i.type === "password" && shown(i));
       for (const f of fields.slice(Math.max(0, fields.indexOf(field)))) setValue(f, password);
       dismissed.add(field);
       suggestion = null;
       closeMenu();
-      renderCard({ status: "saved", title: location.host.replace(/^www\./, ""), saved: vaultName, generated: true });
+      renderCard({ status: "saved", title: location.host.replace(/^www\./, ""), saved: vaultName, generated: true, username, passwordLength });
     } catch (error) {
       renderMenu(error.message, true);
     }
@@ -651,7 +651,14 @@
       .error { color: var(--danger); }
       select { width: 100%; height: 34px; margin-top: 10px; background: var(--surface); color: var(--fg); font: inherit; padding: 0 8px;
         border: 1px solid var(--line); border-radius: 8px; outline: none; }
-      select:focus { border-color: var(--accent); }
+      select:focus, input:focus { border-color: var(--accent); }
+      .fields { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+      .field { display: flex; flex-direction: column; gap: 3px; }
+      .field .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+      .field .value { word-break: break-all; }
+      .field .secret { font-family: var(--mono); letter-spacing: .1em; }
+      input { width: 100%; box-sizing: border-box; height: 32px; background: var(--surface); color: var(--fg); font: inherit; padding: 0 8px;
+        border: 1px solid var(--line); border-radius: 8px; outline: none; }
       option { background: var(--bg); }
       .buttons { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
       button { font: 600 13px/1 var(--font); height: 32px; padding: 0 14px; cursor: pointer; background: var(--surface); color: var(--fg);
@@ -708,11 +715,33 @@
     head.innerHTML = MARK;
     const lines = [];
     const buttons = el("div", "buttons");
-    const answer = async (choice, vault) => {
+    // What will be saved, so a username the page gave wrongly can be fixed:
+    // the username (editable when `edit`), and the password as dots.
+    const fields = (username, length, edit) => {
+      const box = el("div", "fields");
+      const user = el("div", "field");
+      user.append(el("div", "label", "Username"));
+      let input = null;
+      if (edit) {
+        input = el("input");
+        input.value = username || "";
+        input.placeholder = "No username";
+        input.spellcheck = false;
+        input.autocomplete = "off";
+        user.append(input);
+      } else user.append(el("div", "value", username || "No username"));
+      const pass = el("div", "field");
+      pass.append(el("div", "label", "Password"));
+      pass.append(el("div", "value secret", length ? `${"•".repeat(Math.min(length, 16))}  ${length} characters` : "••••••••"));
+      box.append(user, pass);
+      lines.push(box);
+      return input;
+    };
+    const answer = async (choice, vault, username) => {
       box.replaceChildren(head, el("div", "line", choice === "save" ? "Saving… approve in VisiPass if it asks." : ""));
       try {
-        const result = await send({ kind: "page-offer-answer", choice, vault });
-        if (choice === "save") renderCard({ status: "saved", title: result.title, saved: result.vaultName });
+        const result = await send({ kind: "page-offer-answer", choice, vault, username });
+        if (choice === "save") renderCard({ status: "saved", title: result.title, saved: result.vaultName, username });
         else closeCard();
       } catch (error) {
         renderCard({ status: "error", error: error.message });
@@ -720,7 +749,7 @@
     };
     if (c.status === "new") {
       head.append(`Save login for ${c.host}?`);
-      lines.push(el("div", "line", c.username || "No username"));
+      const user = fields(c.username, c.passwordLength, true);
       const select = el("select");
       for (const v of c.vaults || []) {
         const option = el("option", "", v.name);
@@ -730,19 +759,38 @@
       }
       lines.push(select);
       buttons.append(
-        button("Save", true, () => answer("save", select.value)),
+        button("Save", true, () => answer("save", select.value, user.value)),
         button("Not now", false, () => answer("dismiss")),
         button("Never for this site", false, () => answer("never")),
       );
     } else if (c.status === "changed") {
       head.append(`Update the password for ${c.title}?`);
-      lines.push(el("div", "line", c.username || "No username"));
+      fields(c.username, c.passwordLength, false);
       buttons.append(button("Update", true, () => answer("save")), button("Not now", false, () => answer("dismiss")));
     } else if (c.status === "saved") {
       head.append(c.generated ? "New password saved in VisiPass" : "Saved in VisiPass");
       lines.push(el("div", "line", [c.title, c.saved].filter(Boolean).join(" · ")));
-      if (c.generated) lines.push(el("div", "line", "Finish signing up; VisiPass adds the username when you submit."));
-      cardTimer = setTimeout(closeCard, 6000);
+      if (c.generated) {
+        // Check the username now: change it here and VisiPass keeps the change
+        // when the form is submitted.
+        const user = fields(c.username, c.passwordLength, true);
+        lines.push(el("div", "line", "Finish signing up. If the username is wrong, fix it here."));
+        buttons.append(
+          button("Save username", true, async () => {
+            box.replaceChildren(head, el("div", "line", "Saving…"));
+            try {
+              const result = await send({ kind: "page-draft-username", username: user.value });
+              renderCard({ status: "saved", title: result.title, saved: result.vaultName, username: result.username, passwordLength: c.passwordLength });
+            } catch (error) {
+              renderCard({ status: "error", error: error.message });
+            }
+          }),
+          button("Done", false, closeCard),
+        );
+      } else {
+        fields(c.username, c.passwordLength, false);
+        cardTimer = setTimeout(closeCard, 8000);
+      }
     } else if (String(c.status).startsWith("passkey")) {
       passkeyCard(c, head, lines, buttons);
     } else if (c.status === "totp") {
