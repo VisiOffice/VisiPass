@@ -238,6 +238,30 @@ test("unpacked VisiPass extension", async (t) => {
     }
   });
 
+  await t.test("the generated-password card shows the username, and a correction wins over the form", async () => {
+    await fixture('<form onsubmit="event.preventDefault()"><input name="username" value="wrong-name">' +
+      '<input autocomplete="new-password" type="password"><button>Submit</button></form>');
+    await page.locator("[type=password]").focus();
+    await click(menu, ".item");
+    await page.waitForFunction(() => document.querySelector("[type=password]").value === "fixture-generated");
+    await click(card, "input");
+    await page.keyboard.press("ControlOrMeta+A");
+    await page.keyboard.type("right-name");
+    await click(card, ".buttons button.primary");
+    const saved = async (name) => {
+      const deadline = Date.now() + 5000;
+      while (await worker.evaluate(() => globalThis.lastSavedUsername) !== name) {
+        assert.ok(Date.now() < deadline, `expected the save to carry ${name}`);
+        await delay(50);
+      }
+    };
+    await saved("right-name");
+    await page.locator("[name=username]").fill("still-wrong");
+    await page.locator("button").click();
+    await delay(300);
+    await saved("right-name");
+  });
+
   await t.test("passkey card accepts a trusted cancel in the active modal", async () => {
     await fixture('<dialog id="first"><button>First</button></dialog><dialog id="second"><button>Second</button></dialog>');
     await page.evaluate(() => {

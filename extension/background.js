@@ -63,11 +63,12 @@ async function saveVault() {
   return { vault, vaults };
 }
 
-// What the save card shows: never the password.
+// What the save card shows: never the password, only how long it is.
 const cardOf = (offer) =>
   offer && {
     host: offer.host,
     username: offer.username,
+    passwordLength: (offer.password || offer.draft?.password || "").length,
     status: offer.status,
     title: offer.title,
     vaults: offer.vaults,
@@ -90,6 +91,8 @@ async function submitted(tabId, url, username, password) {
   // The password VisiPass generated on this site: finish that login with the
   // username the form took. It was saved when it was generated.
   if (offer?.draft && offer.origin === origin && offer.draft.password === password) {
+    // A username the person corrected on the card wins over what the form took.
+    if (offer.draft.fixed || !username) username = offer.draft.username || username;
     const result = await ask({ type: "save", url, username, password, item: offer.draft.id, vault: offer.draft.vault });
     matches.delete(origin);
     await clearOffer(tabId);
@@ -109,7 +112,7 @@ async function submitted(tabId, url, username, password) {
   showCard(tabId, next);
 }
 
-async function answer(tabId, choice, vault) {
+async function answer(tabId, choice, vault, username) {
   const offer = await getOffer(tabId);
   if (!offer || offer.draft) throw new Error("There is nothing to save");
   await clearOffer(tabId);
@@ -118,7 +121,9 @@ async function answer(tabId, choice, vault) {
     return {};
   }
   if (choice !== "save") return {};
-  const message = { type: "save", url: offer.url, username: offer.username, password: offer.password };
+  // The person may correct the username on the card before saving a new login.
+  const name = offer.status !== "changed" && typeof username === "string" ? username.trim() : offer.username;
+  const message = { type: "save", url: offer.url, username: name, password: offer.password };
   if (offer.status === "changed") Object.assign(message, { item: offer.id, vault: offer.vault });
   else {
     message.vault = vault || offer.vault;
@@ -200,12 +205,33 @@ async function handle(message, sender) {
       });
       const origin = new URL(sender.url).origin;
       matches.delete(origin);
+      const username = String(message.username || "");
       await setOffer(sender.tab.id, {
         origin,
         host: new URL(sender.url).host.replace(/^www\./, ""),
-        draft: { id: result.id, vault: result.vault, password: message.password },
+        draft: { id: result.id, vault: result.vault, password: message.password, username },
       });
-      return { vaultName: result.vaultName };
+      return { vaultName: result.vaultName, username, passwordLength: message.password.length };
+    }
+    // The username corrected on the card of a login saved from a generated
+    // password: saved now, and kept when the form is submitted.
+    case "page-draft-username": {
+      if (!topFrame || typeof message.username !== "string") throw new Error("Not the page");
+      const offer = await getOffer(sender.tab.id);
+      const origin = new URL(sender.url).origin;
+      if (!offer?.draft || offer.origin !== origin) throw new Error("There is nothing to change");
+      const username = message.username.trim();
+      const result = await ask({
+        type: "save",
+        url: sender.url,
+        username,
+        password: offer.draft.password,
+        item: offer.draft.id,
+        vault: offer.draft.vault,
+      });
+      matches.delete(origin);
+      await setOffer(sender.tab.id, { ...offer, draft: { ...offer.draft, username, fixed: true } });
+      return { title: result.title, vaultName: result.vaultName, username };
     }
     case "page-username": {
       if (!fromPage || typeof message.username !== "string") throw new Error("Not a page");
@@ -228,7 +254,7 @@ async function handle(message, sender) {
     }
     case "page-offer-answer": {
       if (!topFrame) throw new Error("Not the page");
-      return await answer(sender.tab.id, message.choice, message.vault);
+      return await answer(sender.tab.id, message.choice, message.vault, message.username);
     }
     case "page-scheme": {
       if (topFrame) setScheme(message.scheme);
