@@ -7,6 +7,7 @@
 //! written to the access log.
 
 pub mod approval;
+mod combine;
 pub mod grants;
 pub mod kit;
 pub mod log;
@@ -200,6 +201,9 @@ pub struct Daemon<B, A> {
     log: Mutex<AccessLog>,
     /// One prompt at a time; a request queued behind a prompt re-checks grants first.
     approvals: tokio::sync::Mutex<()>,
+    /// Requests waiting for the human, so one prompt can ask about several
+    /// from the same agent session (`combine`).
+    waiting: combine::Queue,
     socket: PathBuf,
     state: PathBuf,
     /// PIDs of the desktop app and the Quick Access palette this daemon launched.
@@ -609,6 +613,7 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
             tokens: Mutex::new(tokens::Tokens::load(state_dir.join("tokens.json"))),
             log: Mutex::new(AccessLog::open(state_dir.join("access.log"))),
             approvals: tokio::sync::Mutex::new(()),
+            waiting: combine::Queue::default(),
             socket,
             state: state_dir.to_path_buf(),
             app: tokio::sync::Mutex::new(None),
@@ -1416,22 +1421,81 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
         if let Some(id) = self.grants().find(requester, need) {
             return Ok(id);
         }
+        let Some(key) = combine::Key::of(requester, prompt) else {
+            let _turn = self.approvals.lock().await;
+            if let Some(id) = self.grants().find(requester, need) {
+                return Ok(id);
+            }
+            let decision = self.approver.ask(prompt).await?;
+            let phone = self.approver.answered_by();
+            return self.granted(requester, need, decision, phone.as_deref());
+        };
+        // Queue, so whichever request gets the turn can ask about this one too.
+        let me = std::sync::Arc::new(combine::Waiting {
+            key,
+            requester: requester.clone(),
+            need: need.clone(),
+            prompt: prompt.clone(),
+            answer: std::sync::Mutex::new(None),
+        });
+        self.waiting.push(me.clone());
+        let _leave = combine::Leave(&self.waiting, me.clone());
         let _turn = self.approvals.lock().await;
+        if let Some(answer) = me.take_answer() {
+            return answer;
+        }
         if let Some(id) = self.grants().find(requester, need) {
             return Ok(id);
         }
-        let decision = self.approver.ask(prompt).await?;
-        if decision == Decision::Deny {
-            return Err(Failure::new(
-                "The human denied this request. Do not retry it; ask them how to proceed",
+        // Let the rest of a session's burst arrive, then ask about it all at once.
+        tokio::time::sleep(combine::GATHER).await;
+        let mut asking = vec![me.clone()];
+        for other in self.waiting.take_with(&me).into_iter().skip(1) {
+            match self.grants().find(&other.requester, &other.need) {
+                Some(id) => other.set_answer(Ok(id)),
+                None => asking.push(other),
+            }
+        }
+        let prompts: Vec<&Prompt> = asking.iter().map(|w| &w.prompt).collect();
+        let decision = match self.approver.ask(&combine::prompt(&prompts)).await {
+            Ok(decision) => decision,
+            Err(failure) => {
+                for other in &asking[1..] {
+                    other.set_answer(Err(failure.clone()));
+                }
+                return Err(failure);
+            }
+        };
+        let phone = self.approver.answered_by();
+        for other in &asking[1..] {
+            other.set_answer(self.granted(
+                &other.requester,
+                &other.need,
+                decision,
+                phone.as_deref(),
             ));
+        }
+        self.granted(requester, need, decision, phone.as_deref())
+    }
+
+    /// The human's answer for one request: a grant recorded as they chose, or
+    /// the refusal.
+    fn granted(
+        &self,
+        requester: &Requester,
+        need: &Need,
+        decision: Decision,
+        phone: Option<&str>,
+    ) -> Result<String, Failure> {
+        if decision == Decision::Deny {
+            return Err(combine::denied());
         }
         let id = self
             .grants()
             .record(requester, need, decision)
             .map_err(|_| Failure::new("Approved, but the grant could not be saved"))?;
         let id = id.unwrap_or_else(|| "once".into());
-        Ok(match self.approver.answered_by() {
+        Ok(match phone {
             Some(phone) => format!("{id} (on the phone \"{phone}\")"),
             None => id,
         })
