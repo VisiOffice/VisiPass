@@ -206,14 +206,16 @@ mod tests {
 
     #[test]
     fn memorable_and_pin() {
+        // A separator no word has: the EFF list has drop-down, felt-tip,
+        // t-shirt and yo-yo, which a "-" count would take for two words.
         let r = Recipe::Memorable {
             words: 4,
-            separator: "-".into(),
+            separator: ".".into(),
             capitalize: true,
             number: true,
         };
         let p = generate(&r).unwrap();
-        assert_eq!(p.expose().split('-').count(), 4);
+        assert_eq!(p.expose().split('.').count(), 4);
         assert!(p.expose().chars().any(|c| c.is_ascii_digit()));
         assert!(entropy(&r) > 51.0);
         let pin = generate(&Recipe::Pin { length: 6 }).unwrap();
