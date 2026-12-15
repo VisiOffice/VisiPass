@@ -429,8 +429,23 @@ end run"#;
     }
 }
 
-const NO_ANSWER: &str =
-    "No one answered the paste window within 2 minutes. Ask the human, then run the command again";
+/// Why a paste window got no answer, in the words of what it asked for: an
+/// agent waiting on a locked vault needs to know every way to unlock it.
+fn no_answer(prompt: &Prompt) -> Failure {
+    Failure::new(match prompt.paste.as_ref().map(|p| &p.mode) {
+        Some(PasteMode::Unlock { purpose: None, .. }) => {
+            "VisiPass is locked and no one unlocked it within 2 minutes. Ask the human to unlock it (at this computer, with `vp unlock` over SSH, or with a paired phone), then run the command again"
+        }
+        Some(PasteMode::Unlock {
+            purpose: Some(_), ..
+        }) => {
+            "No one confirmed the master password within 2 minutes. Ask the human, then run the command again"
+        }
+        _ => {
+            "No one answered the paste window within 2 minutes. Ask the human, then run the command again"
+        }
+    })
+}
 
 impl Desktop {
     async fn native_paste(program: &PathBuf, prompt: &Prompt) -> Result<Option<Secret>, Failure> {
@@ -451,12 +466,12 @@ impl Desktop {
         let output =
             tokio::time::timeout(TIMEOUT + Duration::from_secs(10), child.wait_with_output())
                 .await
-                .map_err(|_| Failure::new(NO_ANSWER))?
+                .map_err(|_| no_answer(prompt))?
                 .map_err(|_| unavailable())?;
         let stdout = Secret::new(String::from_utf8_lossy(&output.stdout).into_owned());
         match serde_json::from_str::<PasteAnswer>(stdout.expose().trim()) {
             Ok(PasteAnswer::Save { value }) => Ok(Some(value)),
-            Ok(PasteAnswer::Timeout) => Err(Failure::new(NO_ANSWER)),
+            Ok(PasteAnswer::Timeout) => Err(no_answer(prompt)),
             // Cancel, a closed window, a crash: nothing is saved.
             Ok(PasteAnswer::Cancel) | Err(_) => Ok(None),
         }
@@ -525,7 +540,7 @@ impl Desktop {
             .await
             .map_err(|_| Failure::new("Could not show the paste window"))?;
         if output.status.code() == Some(5) {
-            return Err(Failure::new(NO_ANSWER));
+            return Err(no_answer(prompt));
         }
         let value = Secret::new(
             String::from_utf8_lossy(&output.stdout)
@@ -581,7 +596,7 @@ end run"#;
                 .to_string(),
         );
         if value.expose() == "\u{5}" {
-            return Err(Failure::new(NO_ANSWER));
+            return Err(no_answer(prompt));
         }
         Ok((output.status.success() && !value.is_blank()).then_some(value))
     }
@@ -740,7 +755,7 @@ impl Approver for Desktop {
             Desktop::AppleScript => Self::applescript_paste(prompt).await,
             Desktop::Terminal => tokio::time::timeout(TIMEOUT, Self::terminal_paste(prompt))
                 .await
-                .map_err(|_| Failure::new(NO_ANSWER))?,
+                .map_err(|_| no_answer(prompt))?,
             Desktop::Unavailable => Err(Failure::new(
                 "visipassd cannot ask the human: it has no graphical session and no terminal. Ask them to run `vp daemon` in a terminal",
             )),
@@ -768,5 +783,32 @@ mod tests {
         assert!(text.contains("Claude &lt;Code&gt;"));
         assert!(text.contains("&lt;b&gt;trust me&lt;/b&gt;"));
         assert!(!text.contains('\x1b'));
+    }
+
+    #[test]
+    fn no_answer_says_what_was_asked() {
+        let asking = |mode| Prompt {
+            who: "Claude Code".into(),
+            action: "unlock".into(),
+            details: vec![],
+            secrets: vec![],
+            purpose: None,
+            timeout_secs: 120,
+            paste: Some(vp_core::ipc::PasteSpec {
+                title: String::new(),
+                vault: String::new(),
+                mode,
+                field: None,
+            }),
+            every_time: false,
+        };
+        let locked = no_answer(&asking(PasteMode::Unlock {
+            retry: false,
+            purpose: None,
+        }));
+        assert!(locked.0.contains("VisiPass is locked"));
+        assert!(locked.0.contains("vp unlock"));
+        let pasted = no_answer(&asking(PasteMode::Secret));
+        assert!(pasted.0.contains("paste window"));
     }
 }

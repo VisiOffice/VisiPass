@@ -7,6 +7,7 @@
 //! written to the access log.
 
 pub mod approval;
+mod combine;
 pub mod grants;
 pub mod kit;
 pub mod log;
@@ -200,6 +201,9 @@ pub struct Daemon<B, A> {
     log: Mutex<AccessLog>,
     /// One prompt at a time; a request queued behind a prompt re-checks grants first.
     approvals: tokio::sync::Mutex<()>,
+    /// Requests waiting for the human, so one prompt can ask about several
+    /// from the same agent session (`combine`).
+    waiting: combine::Queue,
     socket: PathBuf,
     state: PathBuf,
     /// PIDs of the desktop app and the Quick Access palette this daemon launched.
@@ -609,6 +613,7 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
             tokens: Mutex::new(tokens::Tokens::load(state_dir.join("tokens.json"))),
             log: Mutex::new(AccessLog::open(state_dir.join("access.log"))),
             approvals: tokio::sync::Mutex::new(()),
+            waiting: combine::Queue::default(),
             socket,
             state: state_dir.to_path_buf(),
             app: tokio::sync::Mutex::new(None),
@@ -1283,21 +1288,26 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
             ));
         }
         let phones = self.phones()?.clone();
+        // With no endpoint, the phone reaches this computer through the relay,
+        // whose address needs the unlocked vault: it is found below.
         let endpoint = match endpoint {
+            Some(endpoint) if endpoint.trim() == "tailscale" => {
+                Some(phones::tailscale_endpoint().await.ok_or_else(|| {
+                    Failure::new(
+                        "Could not find this computer's Tailscale name. Start Tailscale, or pass the address your phone reaches this computer at: `vp phone pair --endpoint https://...`",
+                    )
+                })?)
+            }
             Some(endpoint) => {
                 let endpoint = endpoint.trim().trim_end_matches('/').to_string();
                 if !endpoint.starts_with("https://") || endpoint.len() > 256 {
                     return Err(Failure::new(
-                        "The endpoint must be an https:// address the phone can reach",
+                        "The endpoint must be an https:// address the phone can reach, or `tailscale`",
                     ));
                 }
-                endpoint
+                Some(endpoint)
             }
-            None => phones::tailscale_endpoint().await.ok_or_else(|| {
-                Failure::new(
-                    "Could not find this computer's Tailscale name. Start Tailscale, or pass the address your phone reaches this computer at: `vp phone pair --endpoint https://...`",
-                )
-            })?,
+            None => None,
         };
         {
             let _turn = self.approvals.lock().await;
@@ -1327,16 +1337,40 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
             phones.confirm_password(password).await?;
         }
         let port = phones.listen().await?;
-        let invite = phones.open_window(endpoint.clone());
+        let via_relay = endpoint.is_none();
+        let endpoint = match endpoint {
+            Some(endpoint) => endpoint,
+            None => phones
+                .relay_endpoint()
+                .ok_or_else(|| Failure::new("VisiPass is locked"))?,
+        };
+        let invite = phones.open_window(endpoint.clone(), phones::computer_name());
         let result = async {
+            if via_relay && !phones.wait_for_tunnel(std::time::Duration::from_secs(15)).await {
+                return Err(Failure::new(
+                    "Could not reach the VisiPass relay. Check this computer is online, or pair through Tailscale: `vp phone pair --endpoint tailscale`",
+                ));
+            }
             let page = phones::pairing_page(&invite, port)?;
             self.approver.show_page(&page).await?;
             let (phone, code) = phones.revealed(&invite.pairing_id).await?;
             let name = vp_core::ipc::clean_text(&phone.name, false, 64);
+            let mut details = vec![("Code on the phone".into(), code.clone())];
+            // Pairing the same phone again replaces it: say so before the yes.
+            for old in phones.replaced_by(&phone)? {
+                details.push((
+                    "Replaces".into(),
+                    format!(
+                        "{}, paired {}",
+                        vp_core::ipc::clean_text(&old.name, false, 64),
+                        &vp_core::time::rfc3339(old.created)[..10]
+                    ),
+                ));
+            }
             let prompt = Prompt {
                 who: "VisiPass".into(),
                 action: format!("pair the phone \"{name}\" to approve requests"),
-                details: vec![("Code on the phone".into(), code.clone())],
+                details,
                 secrets: vec![],
                 purpose: None,
                 timeout_secs: approval::TIMEOUT.as_secs(),
@@ -1352,13 +1386,25 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
             if decision == Decision::Deny {
                 return Err(Failure::new("Pairing was cancelled"));
             }
-            phones.keep(&invite.pairing_id, &phone)?;
-            Ok(json!({
-                "paired": name,
-                "endpoint": endpoint,
-                "serve": format!("tailscale serve --bg http://127.0.0.1:{port}"),
-                "next": "Your phone is asked alongside this computer from now on. Tailscale must be running on the phone, and `serve` on this computer",
-            }))
+            let replaced = phones.keep(&invite.pairing_id, &phone)?;
+            let mut result = if via_relay {
+                json!({
+                    "paired": name,
+                    "endpoint": endpoint,
+                    "next": "Your phone is asked alongside this computer from now on, through the VisiPass relay",
+                })
+            } else {
+                json!({
+                    "paired": name,
+                    "endpoint": endpoint,
+                    "serve": format!("tailscale serve --bg http://127.0.0.1:{port}"),
+                    "next": "Your phone is asked alongside this computer from now on. Tailscale must be running on the phone, and `serve` on this computer",
+                })
+            };
+            if !replaced.is_empty() {
+                result["replaced"] = json!(replaced);
+            }
+            Ok(result)
         }
         .await;
         if result.is_err() {
@@ -1387,22 +1433,81 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
         if let Some(id) = self.grants().find(requester, need) {
             return Ok(id);
         }
+        let Some(key) = combine::Key::of(requester, prompt) else {
+            let _turn = self.approvals.lock().await;
+            if let Some(id) = self.grants().find(requester, need) {
+                return Ok(id);
+            }
+            let decision = self.approver.ask(prompt).await?;
+            let phone = self.approver.answered_by();
+            return self.granted(requester, need, decision, phone.as_deref());
+        };
+        // Queue, so whichever request gets the turn can ask about this one too.
+        let me = std::sync::Arc::new(combine::Waiting {
+            key,
+            requester: requester.clone(),
+            need: need.clone(),
+            prompt: prompt.clone(),
+            answer: std::sync::Mutex::new(None),
+        });
+        self.waiting.push(me.clone());
+        let _leave = combine::Leave(&self.waiting, me.clone());
         let _turn = self.approvals.lock().await;
+        if let Some(answer) = me.take_answer() {
+            return answer;
+        }
         if let Some(id) = self.grants().find(requester, need) {
             return Ok(id);
         }
-        let decision = self.approver.ask(prompt).await?;
-        if decision == Decision::Deny {
-            return Err(Failure::new(
-                "The human denied this request. Do not retry it; ask them how to proceed",
+        // Let the rest of a session's burst arrive, then ask about it all at once.
+        tokio::time::sleep(combine::GATHER).await;
+        let mut asking = vec![me.clone()];
+        for other in self.waiting.take_with(&me).into_iter().skip(1) {
+            match self.grants().find(&other.requester, &other.need) {
+                Some(id) => other.set_answer(Ok(id)),
+                None => asking.push(other),
+            }
+        }
+        let prompts: Vec<&Prompt> = asking.iter().map(|w| &w.prompt).collect();
+        let decision = match self.approver.ask(&combine::prompt(&prompts)).await {
+            Ok(decision) => decision,
+            Err(failure) => {
+                for other in &asking[1..] {
+                    other.set_answer(Err(failure.clone()));
+                }
+                return Err(failure);
+            }
+        };
+        let phone = self.approver.answered_by();
+        for other in &asking[1..] {
+            other.set_answer(self.granted(
+                &other.requester,
+                &other.need,
+                decision,
+                phone.as_deref(),
             ));
+        }
+        self.granted(requester, need, decision, phone.as_deref())
+    }
+
+    /// The human's answer for one request: a grant recorded as they chose, or
+    /// the refusal.
+    fn granted(
+        &self,
+        requester: &Requester,
+        need: &Need,
+        decision: Decision,
+        phone: Option<&str>,
+    ) -> Result<String, Failure> {
+        if decision == Decision::Deny {
+            return Err(combine::denied());
         }
         let id = self
             .grants()
             .record(requester, need, decision)
             .map_err(|_| Failure::new("Approved, but the grant could not be saved"))?;
         let id = id.unwrap_or_else(|| "once".into());
-        Ok(match self.approver.answered_by() {
+        Ok(match phone {
             Some(phone) => format!("{id} (on the phone \"{phone}\")"),
             None => id,
         })
@@ -1442,6 +1547,12 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                         vault["quickUnlock"] = json!({
                             "hours": window.as_secs_f64() / 3600.0,
                             "minutesLeft": status.quick_unlock_remaining.map(|r| r.as_secs() / 60),
+                        });
+                    }
+                    if let Some(days) = status.phone_unlock_days {
+                        vault["phoneUnlock"] = json!({
+                            "days": days,
+                            "until": status.phone_unlock_until.map(vp_core::time::rfc3339),
                         });
                     }
                     vault
@@ -1549,6 +1660,96 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                 }))
             }
             Request::PhonePair { endpoint } => self.pair_phone(requester, endpoint).await,
+            Request::PhoneUnlock { days, off } => {
+                let Some(status) = self.backend.native_status().filter(|s| s.exists) else {
+                    return Err(Failure::new(
+                        "There is no VisiPass vault yet. Run `vp init` to create one",
+                    ));
+                };
+                let shown = |days: Option<u32>, until: Option<u64>| {
+                    json!({
+                        "phoneUnlock": days.is_some(),
+                        "days": days,
+                        "until": until.map(vp_core::time::rfc3339),
+                    })
+                };
+                if days.is_none() && !off {
+                    return Ok(shown(status.phone_unlock_days, status.phone_unlock_until));
+                }
+                // What unlocks the vault is the human's choice, never an agent's.
+                if requester.agent.is_some() {
+                    return Err(Failure::new(
+                        "Only the human can change phone unlock: ask them to run `vp phone unlock` in their own terminal",
+                    ));
+                }
+                if off {
+                    self.backend.native_phone_unlock(None, None).await?;
+                    return Ok(shown(None, None));
+                }
+                let days = days.unwrap_or(7);
+                if !(1..=vp_native::PHONE_UNLOCK_MAX_DAYS).contains(&days) {
+                    return Err(Failure::new(format!(
+                        "Choose 1 to {} days",
+                        vp_native::PHONE_UNLOCK_MAX_DAYS
+                    )));
+                }
+                let _turn = self.approvals.lock().await;
+                let purpose = format!(
+                    "let your paired phones unlock VisiPass with Face ID, for {days} day{} after each time you type the master password",
+                    if days == 1 { "" } else { "s" }
+                );
+                let prompt = Prompt {
+                    who: "VisiPass".into(),
+                    action: purpose.clone(),
+                    details: vec![],
+                    secrets: vec![],
+                    purpose: None,
+                    timeout_secs: approval::TIMEOUT.as_secs(),
+                    every_time: false,
+                    paste: Some(vp_core::ipc::PasteSpec {
+                        mode: PasteMode::Unlock {
+                            retry: false,
+                            purpose: Some(purpose),
+                        },
+                        ..Default::default()
+                    }),
+                };
+                let password = self
+                    .approver
+                    .paste(&prompt)
+                    .await?
+                    .ok_or_else(|| Failure::new("Turning on phone unlock was cancelled"))?;
+                self.backend
+                    .native_phone_unlock(Some(days), Some(password))
+                    .await?;
+                let until = self
+                    .backend
+                    .native_status()
+                    .and_then(|s| s.phone_unlock_until);
+                let mut result = shown(Some(days), until);
+                result["note"] = json!(
+                    "When VisiPass locks, your paired phones get the way back in. Unlock with Face ID on the phone or the master password here, whichever comes first. A restart, sleep or `vp lock --full` needs the master password: here, or `vp unlock` over SSH"
+                );
+                Ok(result)
+            }
+            Request::Unlock { password } => {
+                // Typed in a terminal a person is at, never one an agent drives:
+                // a password typed where an agent reads the screen is the agent's.
+                if requester.agent.is_some() || !requester.seated {
+                    return Err(Failure::new(
+                        "Run `vp unlock` yourself, in your own terminal (SSH is fine); agents cannot unlock VisiPass",
+                    ));
+                }
+                self.backend.native_unlock(password).await?;
+                let until = self
+                    .backend
+                    .native_status()
+                    .and_then(|s| s.phone_unlock_until);
+                Ok(json!({
+                    "unlocked": true,
+                    "phoneUnlockUntil": until.map(vp_core::time::rfc3339),
+                }))
+            }
             Request::Phones => {
                 let phones = self.phones()?;
                 let pairings = phones.pairings()?.ok_or_else(|| {
@@ -1569,6 +1770,7 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                         }))
                         .collect::<Vec<_>>(),
                     "listening": port.map(|port| format!("127.0.0.1:{port}")),
+                    "relay": phones.tunnel_open(),
                 }))
             }
             Request::PhoneRemove { phone } => {
@@ -2064,8 +2266,11 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                     }));
                 }
                 let listed = self.backend.list(&vp_core::model::Scope::default()).await?;
+                // Only what signs in: an API key or token saved with a website is
+                // not a login, so it is never offered on a sign-in form.
                 let mut scored: Vec<(u32, vp_core::model::ItemSummary)> = listed
                     .into_iter()
+                    .filter(|l| matches!(l.summary.category.as_str(), "LOGIN" | "PASSWORD"))
                     .filter_map(|l| {
                         find::page_match(&url, &l.summary).map(|score| (score, l.summary))
                     })
@@ -2079,7 +2284,11 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                     .take(20)
                     .map(|(score, s)| browser_entry(&s, score == 3))
                     .collect();
-                Ok(json!({ "host": find::page_host(&url), "logins": logins }))
+                Ok(json!({
+                    "host": find::page_host(&url),
+                    "site": find::site_of(&url),
+                    "logins": logins,
+                }))
             }
             Request::BrowserSearch { query } => {
                 let listed = self.backend.list(&vp_core::model::Scope::default()).await?;

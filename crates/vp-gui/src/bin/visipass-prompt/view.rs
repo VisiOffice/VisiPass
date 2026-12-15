@@ -109,6 +109,25 @@ fn group_refs(references: &[String]) -> Vec<(String, String, Vec<String>)> {
 /// Past this the list scrolls, so the buttons stay on screen.
 const SECRETS_MAX_HEIGHT: f32 = 260.;
 
+/// A prompt for several requests at once (visipassd's combined approvals)
+/// lists each after the project; past this height that list scrolls.
+const REQUESTS_MAX_HEIGHT: f32 = 220.;
+
+/// Whether the prompt asks about several requests: one numbered detail per
+/// request ("Command 1", "Command 2", …).
+pub fn combined(prompt: &ApprovalPrompt) -> bool {
+    prompt
+        .details
+        .iter()
+        .filter(|(label, _)| {
+            label
+                .rsplit_once(' ')
+                .is_some_and(|(_, n)| n.parse::<u32>().is_ok())
+        })
+        .count()
+        >= 2
+}
+
 impl ApprovalView {
     pub fn new(
         prompt: ApprovalPrompt,
@@ -346,27 +365,41 @@ impl Render for ApprovalView {
         let family: SharedString = t.font_family.clone().into();
 
         let mut details = div().flex().flex_col().gap(px(10.));
+        let combined = combined(&self.prompt);
+        let mut requests = div()
+            .id("requests")
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .max_h(px(REQUESTS_MAX_HEIGHT))
+            .overflow_y_scroll();
         for (label, value) in &self.prompt.details {
-            let is_command = label == "Command" || label == "File";
-            details = details.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .child(self.label(label))
-                    .child(
-                        div()
-                            .text_color(t.foreground)
-                            .when(is_command, |d| {
-                                d.bg(t.well)
-                                    .px(px(8.))
-                                    .py(px(6.))
-                                    .rounded(px(t.radius))
-                                    .font_family(SharedString::from(t.mono_family.clone()))
-                            })
-                            .child(value.clone()),
-                    ),
-            );
+            let is_command = label.starts_with("Command") || label.starts_with("File");
+            let row = div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(self.label(label))
+                .child(
+                    div()
+                        .text_color(t.foreground)
+                        .when(is_command, |d| {
+                            d.bg(t.well)
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(px(t.radius))
+                                .font_family(SharedString::from(t.mono_family.clone()))
+                        })
+                        .child(value.clone()),
+                );
+            if combined && label != "Project" {
+                requests = requests.child(row);
+            } else {
+                details = details.child(row);
+            }
+        }
+        if combined {
+            details = details.child(requests);
         }
         if !self.prompt.secrets.is_empty() {
             let mut rows = div()
