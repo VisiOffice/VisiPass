@@ -186,8 +186,11 @@ impl std::fmt::Debug for DaemonKey {
 /// What the QR code in the VisiPass window carries, and nowhere else.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Invite {
-    /// `https://host.tailnet.ts.net`, where the phone reaches visipassd.
+    /// Where the phone reaches visipassd: the relay's tunnel,
+    /// `https://relay.visipass.app/t/<tunnel_id>`, or `https://host.tailnet.ts.net`.
     pub endpoint: String,
+    /// The computer's name, as the phone shows it (`rdo`).
+    pub name: String,
     pub pairing_id: PairingId,
     pub kem_d: PublicKey,
     /// One-time, valid for the pairing window; the HPKE PSK for the reveal
@@ -198,9 +201,10 @@ pub struct Invite {
 const INVITE: &str = "VisiPass phone pair invite";
 
 impl Invite {
-    pub fn new(endpoint: String, kem_d: PublicKey) -> Self {
+    pub fn new(endpoint: String, name: String, kem_d: PublicKey) -> Self {
         Self {
             endpoint,
+            name,
             pairing_id: vp_crypto::random(),
             kem_d,
             secret: Zeroizing::new(vp_crypto::random()),
@@ -213,6 +217,7 @@ impl Invite {
             INVITE,
             &[
                 Part::Text(&self.endpoint),
+                Part::Text(&self.name),
                 Part::Bytes(&self.pairing_id),
                 Part::Bytes(&self.kem_d),
                 Part::Bytes(self.secret.as_ref()),
@@ -225,15 +230,37 @@ impl Invite {
         const NOT: Error = Error("not a VisiPass pairing code");
         let encoded = uri.trim().strip_prefix(URI_SCHEME).ok_or(NOT)?;
         let bytes = Zeroizing::new(URL_SAFE_NO_PAD.decode(encoded).map_err(|_| NOT)?);
-        let [endpoint, pairing_id, kem_d, secret] = parts(INVITE, &bytes)?;
+        if bytes.len() > MAX_MESSAGE {
+            return Err(Error("message too large"));
+        }
+        // Before the relay (0.16 and earlier) the invite had no name: the
+        // endpoint was the computer's Tailscale address, which names it.
+        let (endpoint, name, pairing_id, kem_d, secret) = match decode(INVITE, &bytes)?.as_slice() {
+            [e, n, p, k, s] => (e.clone(), Some(n.clone()), p.clone(), k.clone(), s.clone()),
+            [e, p, k, s] => (e.clone(), None, p.clone(), k.clone(), s.clone()),
+            _ => return Err(Error("wrong number of fields")),
+        };
         let endpoint = endpoint.text()?;
         if !endpoint.starts_with("https://") || endpoint.len() > 256 {
             return Err(Error("the pairing endpoint is not an https address"));
+        }
+        let host = endpoint["https://".len()..]
+            .split(['.', ':', '/'])
+            .next()
+            .unwrap_or_default();
+        let name = match &name {
+            Some(name) => name.text()?,
+            None if host.is_empty() => "this computer",
+            None => host,
+        };
+        if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+            return Err(Error("the computer's name is not a name"));
         }
         let kem_d = kem_d.fixed()?;
         kem_public(&kem_d)?;
         Ok(Self {
             endpoint: endpoint.into(),
+            name: name.into(),
             pairing_id: pairing_id.fixed()?,
             kem_d,
             secret: Zeroizing::new(secret.fixed()?),
@@ -249,6 +276,7 @@ impl std::fmt::Debug for Invite {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Invite")
             .field("endpoint", &self.endpoint)
+            .field("name", &self.name)
             .field("pairing_id", &self.pairing_id)
             .finish_non_exhaustive()
     }
@@ -517,6 +545,9 @@ pub enum Kind {
     Approve,
     /// Paste a new secret an agent asked for.
     Paste,
+    /// Unlock the locked vault (with phone unlock on), and answer what was
+    /// waiting for it in the same tap. Sealed from `kem_L`, with [`Held`].
+    Unlock,
 }
 
 impl Kind {
@@ -524,6 +555,7 @@ impl Kind {
         match self {
             Kind::Approve => "approve",
             Kind::Paste => "paste",
+            Kind::Unlock => "unlock",
         }
     }
 
@@ -531,6 +563,7 @@ impl Kind {
         match text {
             "approve" => Ok(Kind::Approve),
             "paste" => Ok(Kind::Paste),
+            "unlock" => Ok(Kind::Unlock),
             _ => Err(Error("unknown kind of request")),
         }
     }
@@ -736,6 +769,9 @@ impl Request {
 pub struct SealedRequest {
     pub pairing_id: PairingId,
     pub sealed: Sealed,
+    /// An unlock request's [`Held`], sealed from `kem_D` as the vault locked.
+    /// The phone opens it first: it names `kem_L`, the request's sender.
+    pub held: Option<Sealed>,
 }
 
 impl SealedRequest {
@@ -755,21 +791,130 @@ impl SealedRequest {
                 &Request::info(pairing_id),
                 body,
             )?,
+            held: None,
+        })
+    }
+
+    /// An unlock request: HPKE Auth mode from the lock's `kem_L`, which only
+    /// the [`Held`] beside it, sealed by this pairing's `kem_D`, vouches for.
+    pub fn seal_unlock(
+        kem_l: &DaemonKey,
+        kem_p: &PublicKey,
+        pairing_id: &PairingId,
+        body: &[u8],
+        held: Sealed,
+    ) -> Result<Self> {
+        Ok(Self {
+            held: Some(held),
+            ..Self::seal(kem_l, kem_p, pairing_id, body)?
         })
     }
 
     fn part(&self) -> Part<'_> {
-        Part::List(vec![Part::Bytes(&self.pairing_id), self.sealed.part()])
+        let mut parts = vec![Part::Bytes(&self.pairing_id), self.sealed.part()];
+        parts.extend(self.held.as_ref().map(Sealed::part));
+        Part::List(parts)
     }
 
     fn from_value(value: &Value) -> Result<Self> {
-        let [pairing_id, sealed] = value.list()? else {
-            return Err(Error("wrong number of fields"));
+        let (pairing_id, sealed, held) = match value.list()? {
+            [pairing_id, sealed] => (pairing_id, sealed, None),
+            [pairing_id, sealed, held] => (pairing_id, sealed, Some(Sealed::from_value(held)?)),
+            _ => return Err(Error("wrong number of fields")),
         };
         Ok(Self {
             pairing_id: pairing_id.fixed()?,
             sealed: Sealed::from_value(sealed)?,
+            held,
         })
+    }
+}
+
+// ---- Unlocking ------------------------------------------------------------
+
+/// What a phone holds for one lock, with phone unlock on: `K`, the key the
+/// Account Key was wrapped under as the vault locked, and `kem_L`, the key
+/// that lock's requests come from and its answer goes to. visipassd seals it
+/// to each phone with this pairing's `kem_D` and then forgets `K` and `kem_D`,
+/// so only a phone with its Secure Enclave can give `K` back.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Held {
+    pub lock_id: [u8; 16],
+    pub key: Zeroizing<[u8; 32]>,
+    pub kem_l: PublicKey,
+    /// Seconds since the Unix epoch after which neither side unlocks with it:
+    /// the master password's last use at the computer, plus the days chosen.
+    pub until: u64,
+}
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Held")
+            .field("lock_id", &self.lock_id)
+            .field("until", &self.until)
+            .finish_non_exhaustive()
+    }
+}
+
+const HELD: &str = "VisiPass phone unlock key body";
+
+impl Held {
+    pub fn info(pairing_id: &PairingId) -> Vec<u8> {
+        ad("VisiPass phone unlock key", &[Part::Bytes(pairing_id)])
+    }
+
+    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(ad(
+            HELD,
+            &[
+                Part::Bytes(&self.lock_id),
+                Part::Bytes(self.key.as_ref()),
+                Part::Bytes(&self.kem_l),
+                Part::Uint(self.until),
+            ],
+        ))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let [lock_id, key, kem_l, until] = parts(HELD, bytes)?;
+        Ok(Self {
+            lock_id: lock_id.fixed()?,
+            key: Zeroizing::new(key.fixed()?),
+            kem_l: kem_l.fixed()?,
+            until: until.uint()?,
+        })
+    }
+
+    /// HPKE Auth mode from `kem_D` to `kem_P`, made while the vault is still
+    /// unlocked.
+    pub fn seal(
+        &self,
+        kem_d: &DaemonKey,
+        kem_p: &PublicKey,
+        pairing_id: &PairingId,
+    ) -> Result<Sealed> {
+        Sealed::seal(
+            &OpModeS::Auth(kem_d.pair()),
+            kem_p,
+            &Self::info(pairing_id),
+            &self.encode(),
+        )
+    }
+
+    /// Opens as the phone. The app opens with `kem_P` in the Secure Enclave;
+    /// this is for tests and other clients.
+    pub fn open(
+        sealed: &Sealed,
+        kem_p: &DaemonKey,
+        kem_d: &PublicKey,
+        pairing_id: &PairingId,
+    ) -> Result<Self> {
+        let bytes = sealed.open(
+            &OpModeR::Auth(kem_public(kem_d)?),
+            kem_p,
+            &Self::info(pairing_id),
+        )?;
+        Self::decode(&bytes)
     }
 }
 
@@ -794,6 +939,77 @@ pub fn decode_pending(bytes: &[u8]) -> Result<Vec<SealedRequest>> {
         .collect()
 }
 
+// ---- Notifications --------------------------------------------------------
+
+/// The phone's APNs device token, sent to visipassd on pairing and whenever
+/// iOS changes it. HPKE Auth mode from `kem_P` to `kem_D`: only the paired
+/// phone can say where its notifications go, and the relay carrying it cannot
+/// read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushToken {
+    pub pairing_id: PairingId,
+    pub sealed: Sealed,
+}
+
+const PUSH_TOKEN: &str = "VisiPass phone push token message";
+
+/// APNs device tokens are 32 bytes today; Apple says not to rely on it.
+pub const MAX_PUSH_TOKEN: usize = 100;
+
+impl PushToken {
+    pub fn info(pairing_id: &PairingId) -> Vec<u8> {
+        ad("VisiPass phone push token", &[Part::Bytes(pairing_id)])
+    }
+
+    /// Seals as the phone. The app seals with `kem_P` in the Secure Enclave;
+    /// this is for tests and other clients.
+    pub fn seal(
+        kem_p: &DaemonKey,
+        kem_d: &PublicKey,
+        pairing_id: &PairingId,
+        token: &[u8],
+    ) -> Result<Self> {
+        Ok(Self {
+            pairing_id: *pairing_id,
+            sealed: Sealed::seal(
+                &OpModeS::Auth(kem_p.pair()),
+                kem_d,
+                &Self::info(pairing_id),
+                token,
+            )?,
+        })
+    }
+
+    /// Opens with this pairing's `kem_D`, refusing anything not sealed by its
+    /// `kem_P`.
+    pub fn open(&self, kem_d: &DaemonKey, kem_p: &PublicKey) -> Result<Vec<u8>> {
+        let token = self.sealed.open(
+            &OpModeR::Auth(kem_public(kem_p)?),
+            kem_d,
+            &Self::info(&self.pairing_id),
+        )?;
+        if token.is_empty() || token.len() > MAX_PUSH_TOKEN {
+            return Err(Error("not a push token"));
+        }
+        Ok(token.to_vec())
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        ad(
+            PUSH_TOKEN,
+            &[Part::Bytes(&self.pairing_id), self.sealed.part()],
+        )
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let [pairing_id, sealed] = parts(PUSH_TOKEN, bytes)?;
+        Ok(Self {
+            pairing_id: pairing_id.fixed()?,
+            sealed: Sealed::from_value(&sealed)?,
+        })
+    }
+}
+
 // ---- Answers --------------------------------------------------------------
 
 /// The phone's answer to one request.
@@ -811,6 +1027,13 @@ const ANSWER: &str = "VisiPass phone answer body";
 fn paste_info(pairing_id: &PairingId, request_hash: &[u8; 32]) -> Vec<u8> {
     ad(
         "VisiPass phone paste",
+        &[Part::Bytes(pairing_id), Part::Bytes(request_hash)],
+    )
+}
+
+fn unlock_info(pairing_id: &PairingId, request_hash: &[u8; 32]) -> Vec<u8> {
+    ad(
+        "VisiPass phone unlock answer",
         &[Part::Bytes(pairing_id), Part::Bytes(request_hash)],
     )
 }
@@ -859,6 +1082,43 @@ impl Answer {
         )
     }
 
+    /// The phone gives `K` back for an unlock request, sealed to that lock's
+    /// `kem_L` (HPKE Base) and bound to the request it answers.
+    pub fn seal_key(
+        kem_l: &PublicKey,
+        pairing_id: &PairingId,
+        request_hash: &[u8; 32],
+        key: &[u8; 32],
+    ) -> Result<Sealed> {
+        Sealed::seal(
+            &OpModeS::Base,
+            kem_l,
+            &unlock_info(pairing_id, request_hash),
+            key,
+        )
+    }
+
+    /// visipassd opens `K` with the lock's `kem_L`, after [`Answer::check`].
+    pub fn open_key(
+        &self,
+        kem_l: &DaemonKey,
+        pairing_id: &PairingId,
+    ) -> Result<Option<Zeroizing<[u8; 32]>>> {
+        self.value
+            .as_ref()
+            .map(|sealed| {
+                let key = sealed.open(
+                    &OpModeR::Base,
+                    kem_l,
+                    &unlock_info(pairing_id, &self.request_hash),
+                )?;
+                <[u8; 32]>::try_from(key.as_slice())
+                    .map(Zeroizing::new)
+                    .map_err(|_| Error("not an unlock key"))
+            })
+            .transpose()
+    }
+
     /// What `sign_P` signs: the encoded answer, by hash, for this pairing.
     pub fn signed_bytes(pairing_id: &PairingId, answer: &[u8]) -> Vec<u8> {
         ad(
@@ -869,7 +1129,8 @@ impl Answer {
 
     /// Checks 2 to 4 of "Answering": this answers exactly `sent`, which
     /// visipassd sent as `sent_body` to this pairing; it has not expired; the
-    /// choice was offered; a value comes with a paste, and only with one. That
+    /// choice was offered; a value (a paste, or an unlock's key) comes with a
+    /// paste or an unlock that is not denied, and only then. That
     /// nothing has answered yet is visipassd's to know.
     pub fn check(&self, sent: &Request, sent_body: &[u8], now: u64) -> Result<()> {
         if self.request_id != sent.request_id || self.request_hash != Request::hash(sent_body) {
@@ -881,7 +1142,8 @@ impl Answer {
         if !sent.choices.contains(&self.choice) {
             return Err(Error("that choice was not offered"));
         }
-        let wants_value = sent.kind == Kind::Paste && self.choice != Choice::Deny;
+        let wants_value =
+            matches!(sent.kind, Kind::Paste | Kind::Unlock) && self.choice != Choice::Deny;
         if wants_value != self.value.is_some() {
             return Err(Error("a pasted value is missing or unexpected"));
         }
