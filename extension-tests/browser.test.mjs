@@ -287,6 +287,44 @@ test("unpacked VisiPass extension", async (t) => {
     }
   });
 
+  await t.test("the popup's + menu makes a password to copy, with the options asked for", async () => {
+    const id = new URL(worker.url()).host;
+    const popup = await context.newPage();
+    try {
+      await popup.addInitScript({ path: new URL("fake-host.js", import.meta.url).pathname });
+      await popup.addInitScript(() => {
+        window.copied = [];
+        window.closes = 0;
+        navigator.clipboard.writeText = async (text) => { window.copied.push(text); };
+        window.close = () => { window.closes += 1; };
+      });
+      await popup.goto(`chrome-extension://${id}/popup.html`);
+      await popup.evaluate(() => chrome.storage.local.remove("generator"));
+      await popup.locator("#new").click();
+      await popup.locator("#new-password").click();
+      const shown = popup.locator(".generated");
+      await popup.waitForFunction(() => document.querySelector(".generated")?.textContent === "random-20-9!");
+      assert.equal(await shown.locator(".digit").count(), 3, "digits are coloured");
+      assert.equal(await shown.locator(".symbol").count(), 3, "symbols are coloured");
+      await popup.locator(".option", { hasText: "Special characters" }).locator("input").click();
+      await popup.waitForFunction(() => window.recipes.at(-1).symbols === false);
+      await popup.locator(".option", { hasText: "Type" }).locator("select").selectOption("memorable");
+      await popup.waitForFunction(() => document.querySelector(".generated")?.textContent === "memorable-5-9!");
+      assert.deepEqual(await popup.evaluate(() => window.recipes.at(-1)), {
+        kind: "memorable", words: 5, separator: "-", capitalize: true, number: true,
+      });
+      await popup.getByRole("button", { name: "Copy and close" }).click();
+      await popup.waitForFunction(() => window.closes === 1);
+      assert.deepEqual(await popup.evaluate(() => window.copied), ["memorable-5-9!"]);
+      // The choices are remembered for next time.
+      const saved = await popup.evaluate(() => chrome.storage.local.get("generator"));
+      assert.equal(saved.generator.kind, "memorable");
+      assert.equal(saved.generator.symbols, false);
+    } finally {
+      await popup.close();
+    }
+  });
+
   await t.test("passkey card accepts a trusted cancel in the active modal", async () => {
     await fixture('<dialog id="first"><button>First</button></dialog><dialog id="second"><button>Second</button></dialog>');
     await page.evaluate(() => {

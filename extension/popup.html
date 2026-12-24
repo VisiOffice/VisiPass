@@ -12,7 +12,13 @@
         <input id="search" type="search" placeholder="Search logins" autocomplete="off" spellcheck="false" />
         <button id="clear" class="clear" title="Clear search" hidden></button>
       </label>
-      <button id="new" class="round primary" title="New login"></button>
+      <div class="new-wrap">
+        <button id="new" class="round primary" title="New" aria-haspopup="menu" aria-expanded="false"></button>
+        <div id="new-menu" class="menu" role="menu" hidden>
+          <button id="new-login" role="menuitem"></button>
+          <button id="new-password" role="menuitem"></button>
+        </div>
+      </div>
       <button id="settings" class="iconbtn" title="Settings"></button>
     </header>
     <main>

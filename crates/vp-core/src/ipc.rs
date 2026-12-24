@@ -594,8 +594,12 @@ pub enum Request {
         #[serde(default)]
         force: bool,
     },
-    /// A strong password for a sign-up form. Nothing is saved.
-    BrowserGenerate,
+    /// A strong password for a sign-up form, or the popup's generator (which
+    /// names a recipe). Nothing is saved.
+    BrowserGenerate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipe: Option<crate::generate::Recipe>,
+    },
     /// The vaults a login saved from the browser can go to. Names only.
     BrowserVaults,
     /// A login typed or generated on the page at `url`. With `check`, compares
@@ -740,7 +744,7 @@ impl Request {
             Request::BrowserSearch { .. } => "browser-search",
             Request::BrowserFill { .. } => "browser-fill",
             Request::CreateVault { .. } => "create-vault",
-            Request::BrowserGenerate => "browser-generate",
+            Request::BrowserGenerate { .. } => "browser-generate",
             Request::BrowserVaults => "browser-vaults",
             Request::BrowserSave { check: true, .. } => "browser-check",
             Request::BrowserSave { .. } => "browser-save",

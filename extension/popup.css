@@ -127,3 +127,25 @@ option { background: var(--bg); }
 button.small { height: 26px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); font-size: 12px; font-weight: 600; }
 button.small:hover { background: var(--surface-2); }
 .back { display: inline-flex; align-items: center; gap: 4px; background: transparent; border: 0; color: var(--accent); padding: 4px 0; font-weight: 600; }
+
+/* The + menu */
+.new-wrap { position: relative; flex: none; }
+.menu { position: absolute; right: 0; top: 42px; z-index: 10; min-width: 190px; padding: 6px; background: var(--bg); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 10px 30px rgb(0 0 0 / .35); display: flex; flex-direction: column; }
+.menu button { display: flex; align-items: center; gap: 12px; height: 38px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; text-align: left; font-weight: 500; }
+.menu button:hover, .menu button:focus-visible { background: var(--surface-2); outline: none; }
+.menu .chip { width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+
+/* The password generator */
+.generated { font-family: var(--mono); font-size: 19px; line-height: 1.5; text-align: center; word-break: break-all; padding: 18px 10px 6px; min-height: 76px; }
+.generated .digit { color: var(--accent); }
+.generated .symbol { color: var(--danger); }
+.strength { text-align: center; font-size: 12px; font-weight: 600; margin-bottom: 14px; }
+.strength.weak { color: var(--danger); }
+.strength.good { color: var(--muted); }
+.strength.strong { color: var(--accent); }
+.gen-tools { display: flex; gap: 8px; justify-content: center; margin-bottom: 14px; }
+.option { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; min-height: 46px; }
+.option + .option { border-top: 1px solid var(--line); }
+.option select { background: var(--surface-2); color: var(--fg); border: 1px solid var(--line); border-radius: 8px; height: 30px; padding: 0 8px; font: inherit; }
+.option input[type=range] { flex: 1; max-width: 220px; accent-color: var(--accent); }
+.option input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--accent); }
