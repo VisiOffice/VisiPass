@@ -625,7 +625,7 @@ impl Store {
         }
         let checkpoint = u.checkpoint();
         let tx = self.conn.transaction()?;
-        let applied = apply_rows(&tx, u, vaults, revisions, Some(&writers));
+        let applied = apply_rows(&tx, u, vaults, revisions, Some(&writers), self.attrs_stamp);
         let result = applied.and_then(|(touched, count)| {
             u.local.peers.insert(
                 device,
@@ -675,7 +675,7 @@ impl Store {
         let checkpoint = u.checkpoint();
         let tx = self.conn.transaction()?;
         let result = (|| {
-            let (touched, count) = apply_rows(&tx, u, vaults, revisions, None)?;
+            let (touched, count) = apply_rows(&tx, u, vaults, revisions, None, self.attrs_stamp)?;
             for entry in seen.list()? {
                 let [id, seq, hash] = entry.list()? else {
                     return Err(Error("A sync file was refused (malformed)".into()));
@@ -879,6 +879,54 @@ impl Store {
     }
 }
 
+/// A vault both devices have, whose attributes (its name) differ: the later
+/// change wins everywhere, by its stamp, then by the plaintext's bytes so
+/// devices agree on a tie. Attributes stamped 0 (never changed since the vault
+/// was made) never replace another device's. Re-sealed under this device's
+/// key, which may differ for a vault made on two devices. Whether ours changed.
+fn take_attrs(
+    tx: &Transaction,
+    u: &mut Unlocked,
+    vault_id: &str,
+    theirs: &[u8],
+    stamp: AttrsStamp,
+) -> Result<bool> {
+    let theirs = vp_crypto::unpad(theirs)?;
+    let state = u.vault(vault_id)?;
+    let sealed_ours: Vec<u8> = tx.query_row(
+        "SELECT attrs FROM vault WHERE vault_id = ?1",
+        [vault_id],
+        |r| r.get(0),
+    )?;
+    if h(&sealed_ours) != state.attrs_hash {
+        return Err(tampered("vault attributes"));
+    }
+    let padded = vp_crypto::open(
+        &state.key,
+        &attrs_ad(vault_id, state.generation),
+        &sealed_ours,
+    )?;
+    let ours = vp_crypto::unpad(&padded)?;
+    let (their_stamp, our_stamp) = (stamp(theirs), stamp(ours));
+    if their_stamp == 0 || (their_stamp, theirs) <= (our_stamp, ours) {
+        return Ok(false);
+    }
+    let sealed = vp_crypto::seal(
+        &state.key,
+        &attrs_ad(vault_id, state.generation),
+        &vp_crypto::pad(theirs),
+    );
+    tx.execute(
+        "UPDATE vault SET attrs = ?2 WHERE vault_id = ?1",
+        params![vault_id, sealed],
+    )?;
+    u.vaults
+        .get_mut(vault_id)
+        .ok_or_else(|| tampered("vault"))?
+        .attrs_hash = h(&sealed);
+    Ok(true)
+}
+
 /// Stores a file's vault and revision rows after checking each one. A vault
 /// already here under another key (made on two devices before they synced)
 /// keeps its own key; the other device's rows are re-sealed under it.
@@ -890,6 +938,7 @@ fn apply_rows(
     vaults: &Value,
     revisions: &Value,
     writers: Option<&[[u8; 16]]>,
+    stamp: AttrsStamp,
 ) -> Result<(Vec<String>, usize)> {
     let malformed = || Error("A sync file was refused (malformed)".into());
     let wrap_key = u.derived("VisiPass vault key wrap");
@@ -903,10 +952,21 @@ fn apply_rows(
         let (wrapped, attrs) = (wrapped.bytes()?, attrs.bytes()?);
         let key = vp_crypto::unwrap(&wrap_key, &vk_ad(&u.account_id, &id, generation), wrapped)
             .map_err(|_| tampered("a synced vault key"))?;
-        vp_crypto::open(&key, &attrs_ad(&id, generation), attrs)
+        let theirs = vp_crypto::open(&key, &attrs_ad(&id, generation), attrs)
             .map_err(|_| tampered("synced vault attributes"))?;
-        let same = match u.vaults.get(&id) {
-            Some(v) => v.generation == generation && v.key.expose() == key.expose(),
+        let existing = u.vaults.get(&id).map(|v| {
+            (
+                v.attrs_hash != h(attrs),
+                v.generation == generation && v.key.expose() == key.expose(),
+            )
+        });
+        let same = match existing {
+            Some((differ, same)) => {
+                if differ && take_attrs(tx, u, &id, &theirs, stamp)? && !touched.contains(&id) {
+                    touched.push(id.clone());
+                }
+                same
+            }
             None => {
                 tx.execute(
                     "INSERT INTO vault VALUES (?1, ?2, ?3, ?4, 0, x'', x'', 0)",

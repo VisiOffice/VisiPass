@@ -332,7 +332,9 @@ struct VaultState {
     sequence: u64,
     attrs_hash: [u8; 32],
     wrapped_hash: [u8; 32],
-    /// The own revision number its creation took, or 0 if it came from elsewhere.
+    /// The own revision number its creation, or the last change to its
+    /// attributes here, took; 0 if neither happened on this device. A change
+    /// file carries the vault while this is past what was exported.
     origin: u64,
     revisions: Revisions,
 }
@@ -505,7 +507,8 @@ fn derive(ak: &Key, label: &str, account_id: &[u8; 16], generation: u64) -> Key 
 struct Checkpoint {
     sequence: u64,
     local: Local,
-    vaults: BTreeMap<String, (u64, u64, Revisions)>,
+    /// Each vault's sequence, origin, attributes hash and revisions.
+    vaults: BTreeMap<String, (u64, u64, [u8; 32], Revisions)>,
 }
 
 impl Unlocked {
@@ -516,7 +519,12 @@ impl Unlocked {
             vaults: self
                 .vaults
                 .iter()
-                .map(|(id, v)| (id.clone(), (v.sequence, v.origin, v.revisions.clone())))
+                .map(|(id, v)| {
+                    (
+                        id.clone(),
+                        (v.sequence, v.origin, v.attrs_hash, v.revisions.clone()),
+                    )
+                })
                 .collect(),
         }
     }
@@ -525,10 +533,11 @@ impl Unlocked {
         self.sequence = c.sequence;
         self.local = c.local;
         self.vaults.retain(|id, _| c.vaults.contains_key(id));
-        for (id, (sequence, origin, revisions)) in c.vaults {
+        for (id, (sequence, origin, attrs_hash, revisions)) in c.vaults {
             if let Some(v) = self.vaults.get_mut(&id) {
                 v.sequence = sequence;
                 v.origin = origin;
+                v.attrs_hash = attrs_hash;
                 v.revisions = revisions;
             }
         }
@@ -745,6 +754,16 @@ pub struct Store {
     conn: Connection,
     path: PathBuf,
     sequence_file: PathBuf,
+    attrs_stamp: AttrsStamp,
+}
+
+/// When a vault's attributes were last changed (ms), read from their plaintext
+/// by the program that wrote them; 0 when they say nothing. Sync keeps the
+/// later of two versions of an existing vault's attributes.
+pub type AttrsStamp = fn(&[u8]) -> u64;
+
+fn no_stamp(_: &[u8]) -> u64 {
+    0
 }
 
 /// A current revision's overview as stored: its item ID, revision and plaintext.
@@ -864,6 +883,7 @@ impl Store {
             conn,
             path: path.to_path_buf(),
             sequence_file: sequence_file.to_path_buf(),
+            attrs_stamp: no_stamp,
         };
         SequenceWriter(sequence_file).write(1)?;
         Ok((store, unlocked))
@@ -878,6 +898,7 @@ impl Store {
             conn,
             path: path.to_path_buf(),
             sequence_file: sequence_file.to_path_buf(),
+            attrs_stamp: no_stamp,
         })
     }
 
@@ -1188,6 +1209,48 @@ impl Store {
             unlocked.restore(checkpoint);
         }
         result.map(|_| was)
+    }
+
+    /// How sync orders two versions of a vault's attributes (see [`AttrsStamp`]).
+    pub fn set_attrs_stamp(&mut self, stamp: AttrsStamp) {
+        self.attrs_stamp = stamp;
+    }
+
+    /// Replaces a vault's attributes (its name), sealed under its key, and
+    /// marks the vault for the next change file so other devices take them.
+    pub fn set_vault_attrs(
+        &mut self,
+        unlocked: &mut Unlocked,
+        vault_id: &str,
+        attrs: &[u8],
+    ) -> Result<()> {
+        let state = unlocked.vault(vault_id)?;
+        let sealed = vp_crypto::seal(
+            &state.key,
+            &attrs_ad(vault_id, state.generation),
+            &vp_crypto::pad(attrs),
+        );
+        let checkpoint = unlocked.checkpoint();
+        let origin = unlocked.local.next_rev;
+        unlocked.local.next_rev += 1;
+        let state = unlocked
+            .vaults
+            .get_mut(vault_id)
+            .ok_or_else(|| tampered("vault"))?;
+        state.attrs_hash = h(&sealed);
+        state.origin = origin;
+        let tx = self.conn.transaction()?;
+        let result = tx
+            .execute(
+                "UPDATE vault SET attrs = ?2, origin = ?3 WHERE vault_id = ?1",
+                params![vault_id, sealed, origin],
+            )
+            .map_err(Error::from)
+            .and_then(|_| commit(&self.sequence_file, unlocked, &[vault_id], tx));
+        if result.is_err() {
+            unlocked.restore(checkpoint);
+        }
+        result
     }
 
     /// Vault IDs and their decrypted attributes.

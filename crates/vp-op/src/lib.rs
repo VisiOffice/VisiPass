@@ -460,6 +460,16 @@ impl Backend for OpBackend {
         self.new_vault(name.trim()).await
     }
 
+    async fn rename_vault(&self, vault: &str, name: &str) -> Result<VaultRef, Failure> {
+        self.edit_vault_name(vault, name.trim()).await
+    }
+
+    async fn release_vault_names(&self, _vault: &str) -> Result<Vec<String>, Failure> {
+        Err(Failure::new(
+            "1Password keeps no old vault names; there is nothing to release",
+        ))
+    }
+
     async fn item(&self, id: &str, vault: &str) -> Result<vp_core::model::Item, Failure> {
         self.get_item(id, vault).await
     }

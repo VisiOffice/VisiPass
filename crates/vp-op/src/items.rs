@@ -105,6 +105,50 @@ impl OpBackend {
         }
     }
 
+    /// `op vault edit --name`, once, then reads the vault list back.
+    pub(crate) async fn edit_vault_name(
+        &self,
+        vault: &str,
+        name: &str,
+    ) -> Result<VaultRef, Failure> {
+        let vaults = self.vault_list(None).await?;
+        let target = vaults
+            .iter()
+            .find(|v| v.id == vault)
+            .or_else(|| vaults.iter().find(|v| v.name.eq_ignore_ascii_case(vault)))
+            .cloned()
+            .ok_or_else(|| Failure::new(format!("No vault named \"{vault}\"")))?;
+        if name.is_empty() {
+            return Err(Failure::new("A vault needs a name"));
+        }
+        if vaults
+            .iter()
+            .any(|v| v.id != target.id && v.name.eq_ignore_ascii_case(name))
+        {
+            return Err(Failure::new(format!(
+                "A vault named \"{name}\" already exists"
+            )));
+        }
+        let unverified = "The vault may have been renamed, but could not be verified; check the vault list (1Password details suppressed)";
+        self.op(
+            &["vault", "edit", &target.id, "--name", name],
+            Call {
+                failure: Some(unverified),
+                ..Call::default()
+            },
+        )
+        .await?;
+        match self
+            .vault_list(None)
+            .await?
+            .into_iter()
+            .find(|v| v.id == target.id)
+        {
+            Some(v) if v.name == name => Ok(v),
+            _ => Err(Failure::new(unverified)),
+        }
+    }
+
     async fn raw_item(&self, id: &str, vault: &str, failure: &str) -> Result<Secret, Failure> {
         Ok(Secret::new(
             self.op(

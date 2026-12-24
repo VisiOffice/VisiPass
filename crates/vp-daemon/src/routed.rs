@@ -104,6 +104,14 @@ impl<U: Unlock> Backend for Routed<U> {
         route!(self, create_vault(name))
     }
 
+    async fn rename_vault(&self, vault: &str, name: &str) -> Result<VaultRef, Failure> {
+        route!(self, rename_vault(vault, name))
+    }
+
+    async fn release_vault_names(&self, vault: &str) -> Result<Vec<String>, Failure> {
+        route!(self, release_vault_names(vault))
+    }
+
     async fn item(&self, id: &str, vault: &str) -> Result<Item, Failure> {
         route!(self, item(id, vault))
     }

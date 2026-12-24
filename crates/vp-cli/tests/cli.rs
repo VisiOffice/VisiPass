@@ -741,6 +741,8 @@ fn app_only_requests_are_refused_on_the_public_socket() {
         serde_json::json!({"type": "set-favorite", "id": "o".repeat(26), "vault": "Dev", "favorite": true}),
         serde_json::json!({"type": "save-item", "item": {"title": "x", "category": "LOGIN", "vault": {"id": "v", "name": "Dev"}}}),
         serde_json::json!({"type": "duplicates"}),
+        serde_json::json!({"type": "rename-vault", "vault": "Dev", "name": "Ops"}),
+        serde_json::json!({"type": "release-vault-names", "vault": "Dev"}),
         serde_json::json!({"type": "merge-items", "merges": [{"keep": {"id": "o".repeat(26), "vault": "Dev"}, "archive": []}]}),
     ] {
         let stream = std::os::unix::net::UnixStream::connect(world.path("vp.sock")).unwrap();

@@ -121,6 +121,8 @@ If the vault the human names does not exist yet, create it (the human approves; 
 vp vault create VisiStaff --purpose "SES credentials for VisiStaff"
 ```
 
+Only the human renames vaults (right-click a vault in the app). References using a vault's old name keep working until the human releases it, so do not rewrite them; new references should use the new name.
+
 ## Check or update a login password
 
 ```bash

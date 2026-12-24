@@ -1151,3 +1151,102 @@ async fn phone_unlock_is_off_unless_turned_on_and_a_forged_setting_is_ignored() 
         "turning it on takes the master password"
     );
 }
+
+fn resolves(backend: &NativeBackend<Scripted>, reference: &str) -> impl Future<Output = bool> {
+    let reference = SecretRef::parse(reference).unwrap();
+    async move { backend.resolve(&[reference]).await.is_ok() }
+}
+
+#[tokio::test]
+async fn a_renamed_vault_answers_to_its_old_name_until_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = created(&dir).await;
+    let renamed = backend.rename_vault("Private", "Personal").await.unwrap();
+    assert_eq!(renamed.id, private().id);
+    assert_eq!(renamed.name, "Personal");
+    assert!(resolves(&backend, "op://Personal/Example/password").await);
+    assert!(
+        resolves(&backend, "op://Private/Example/password").await,
+        "references using the old name keep working"
+    );
+    let old_scope = Scope {
+        vault: Some("private".into()),
+        ..Scope::default()
+    };
+    assert_eq!(backend.list(&old_scope).await.unwrap().len(), 1);
+
+    let taken = backend.create_vault("private").await.unwrap_err();
+    assert!(
+        taken
+            .0
+            .contains("old name of the vault now called \"Personal\""),
+        "{}",
+        taken.0
+    );
+    backend.create_vault("Work").await.unwrap();
+    let clash = backend.rename_vault("Work", "Personal").await.unwrap_err();
+    assert!(clash.0.contains("already exists"), "{}", clash.0);
+    let clash = backend.rename_vault("Work", "Private").await.unwrap_err();
+    assert!(clash.0.contains("old name"), "{}", clash.0);
+
+    // It survives a restart.
+    drop(backend);
+    let backend =
+        NativeBackend::with_params(paths(&dir), Scripted::new(vec![Some(PASSWORD)]), CHEAP);
+    assert!(resolves(&backend, "op://Private/Example/password").await);
+    let names: Vec<String> = backend
+        .vaults(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|v| v.name)
+        .collect();
+    assert!(
+        names.contains(&"Personal".to_string()) && !names.contains(&"Private".to_string()),
+        "{names:?}"
+    );
+
+    assert_eq!(
+        backend.release_vault_names("Personal").await.unwrap(),
+        ["Private"]
+    );
+    assert!(!resolves(&backend, "op://Private/Example/password").await);
+    assert!(
+        backend
+            .release_vault_names("Personal")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let other = backend.create_vault("Private").await.unwrap();
+    assert_ne!(
+        other.id,
+        private().id,
+        "a released name can go to another vault"
+    );
+}
+
+#[tokio::test]
+async fn renaming_back_and_forth_keeps_each_old_name_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = created(&dir).await;
+    backend.rename_vault("Private", "Personal").await.unwrap();
+    let back = backend.rename_vault("Personal", "Private").await.unwrap();
+    assert_eq!(
+        back.name, "Private",
+        "a vault may take back its own old name"
+    );
+    backend.rename_vault("Private", "Home").await.unwrap();
+    let mut released = backend.release_vault_names("Home").await.unwrap();
+    released.sort();
+    assert_eq!(released, ["Personal", "Private"]);
+    let same = backend.rename_vault("Home", "Home").await.unwrap();
+    assert_eq!(same.name, "Home");
+    assert!(
+        backend
+            .release_vault_names("Home")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

@@ -37,7 +37,7 @@ fn random_hex(len: usize) -> Option<String> {
 }
 
 /// The vault segment of `op://Vault/Item/field`.
-fn vault_of(reference: &str) -> &str {
+pub(crate) fn vault_of(reference: &str) -> &str {
     reference
         .split_once("://")
         .map(|(_, rest)| rest)
@@ -120,6 +120,23 @@ impl Tokens {
         self.records.push(record.clone());
         self.save()?;
         Ok((record, secret))
+    }
+
+    /// Takes released vault names out of every token's scope, so a vault that
+    /// later takes one of them is not reachable through it. Returns how many
+    /// tokens changed.
+    pub fn forget_vault_names(&mut self, names: &[String]) -> std::io::Result<usize> {
+        let released = |v: &String| names.iter().any(|n| n.eq_ignore_ascii_case(v));
+        let mut changed = 0;
+        for record in &mut self.records {
+            let before = record.vaults.len();
+            record.vaults.retain(|v| !released(v));
+            changed += usize::from(record.vaults.len() != before);
+        }
+        if changed > 0 {
+            self.save()?;
+        }
+        Ok(changed)
     }
 
     pub fn verify(&self, token: &str) -> Option<TokenRecord> {
