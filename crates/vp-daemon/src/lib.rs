@@ -2450,13 +2450,19 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                 let vault = self.backend.create_vault(name).await?;
                 Ok(json!({ "created": true, "vault": { "id": vault.id, "name": vault.name } }))
             }
-            Request::BrowserGenerate => {
-                let password = vp_core::generate::generate(&vp_core::generate::Recipe::Random {
+            Request::BrowserGenerate { recipe } => {
+                let recipe = recipe.unwrap_or(vp_core::generate::Recipe::Random {
                     length: 20,
                     digits: true,
                     symbols: true,
                     avoid_ambiguous: true,
-                })?;
+                });
+                if let vp_core::generate::Recipe::Memorable { separator, .. } = &recipe
+                    && separator.chars().count() > 3
+                {
+                    return Err(Failure::new("A separator has at most 3 characters"));
+                }
+                let password = vp_core::generate::generate(&recipe)?;
                 Ok(json!({ "password": password.expose() }))
             }
             Request::BrowserPasskeys {
@@ -2778,7 +2784,7 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                 | Request::Log { .. }
                 | Request::BrowserMatch { unlock: false, .. }
                 | Request::BrowserPasskeys { unlock: false, .. }
-                | Request::BrowserGenerate
+                | Request::BrowserGenerate { .. }
                 | Request::BrowserVaults
         ) || (channel == Channel::App
             && matches!(request, Request::Vaults { .. } | Request::Items { .. }));
@@ -2827,7 +2833,7 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                 Request::BrowserMatch { .. }
                     | Request::BrowserSearch { .. }
                     | Request::BrowserFill { .. }
-                    | Request::BrowserGenerate
+                    | Request::BrowserGenerate { .. }
                     | Request::BrowserVaults
                     | Request::BrowserSave { .. }
                     | Request::BrowserAddTotp { .. }

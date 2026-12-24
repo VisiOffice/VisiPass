@@ -165,7 +165,36 @@ document.getElementById("open").addEventListener("click", (e) => {
   e.preventDefault();
   ask({ type: "open-app" }).then(() => window.close()).catch((error) => say(error.message, true));
 });
-document.getElementById("new").addEventListener("click", () => newLogin());
+// The + menu: a new login, or a password to copy (like Proton's).
+const newButton = document.getElementById("new");
+const newMenu = document.getElementById("new-menu");
+function showNewMenu(open) {
+  newMenu.hidden = !open;
+  newButton.setAttribute("aria-expanded", String(open));
+  if (open) newMenu.querySelector("button").focus();
+}
+newButton.addEventListener("click", (e) => {
+  e.stopPropagation();
+  showNewMenu(newMenu.hidden);
+});
+document.addEventListener("click", (e) => {
+  if (!newMenu.hidden && !newMenu.contains(e.target)) showNewMenu(false);
+});
+newMenu.addEventListener("keydown", (e) => {
+  const entries = [...newMenu.querySelectorAll("button")];
+  const at = entries.indexOf(document.activeElement);
+  if (e.key === "Escape") { showNewMenu(false); newButton.focus(); e.preventDefault(); e.stopPropagation(); }
+  if (e.key === "ArrowDown") { entries[(at + 1) % entries.length].focus(); e.preventDefault(); }
+  if (e.key === "ArrowUp") { entries[(at - 1 + entries.length) % entries.length].focus(); e.preventDefault(); }
+});
+document.getElementById("new-login").addEventListener("click", () => {
+  showNewMenu(false);
+  newLogin();
+});
+document.getElementById("new-password").addEventListener("click", () => {
+  showNewMenu(false);
+  generator();
+});
 document.getElementById("settings").addEventListener("click", () => chrome.runtime.openOptionsPage());
 
 async function load() {
@@ -472,7 +501,140 @@ function input(label, initial, { hidden = false, multiline = false } = {}) {
   return { box, field };
 }
 
-async function newLogin() {
+// ---- The password generator ----
+
+const GENERATOR = { kind: "random", length: 20, symbols: true, digits: true, words: 5, capitalize: true, number: true };
+
+function recipeOf(o) {
+  return o.kind === "memorable"
+    ? { kind: "memorable", words: o.words, separator: "-", capitalize: o.capitalize, number: o.number }
+    : { kind: "random", length: o.length, digits: o.digits, symbols: o.symbols, avoid_ambiguous: true };
+}
+
+// Bits of entropy, roughly: enough to say weak, good or strong.
+function strength(o) {
+  const bits =
+    o.kind === "memorable"
+      ? o.words * Math.log2(7776) + (o.number ? Math.log2(10 * o.words) : 0)
+      : o.length * Math.log2(47 + (o.digits ? 8 : 0) + (o.symbols ? 25 : 0));
+  return bits >= 80 ? ["strong", "Strong"] : bits >= 60 ? ["good", "Good"] : ["weak", "Weak"];
+}
+
+// Digits and symbols in their own colours, so the password is easy to read.
+function coloured(password) {
+  const box = el("div", "generated");
+  for (const ch of password) {
+    const cls = /[0-9]/.test(ch) ? "digit" : /[A-Za-z]/.test(ch) ? "" : "symbol";
+    box.append(cls ? el("span", cls, ch) : document.createTextNode(ch));
+  }
+  return box;
+}
+
+async function generator() {
+  shown = null;
+  const { generator: saved } = await chrome.storage.local.get("generator");
+  const o = { ...GENERATOR, ...(saved || {}) };
+  let password = "";
+  const shownPassword = el("div", "generated");
+  const rating = el("div", "strength");
+  let pending = 0;
+  async function regenerate() {
+    const mine = ++pending;
+    chrome.storage.local.set({ generator: o });
+    try {
+      const reply = await ask({ type: "generate", recipe: recipeOf(o) });
+      if (mine !== pending) return;
+      password = reply.password;
+      shownPassword.replaceChildren(...coloured(password).childNodes);
+      const [cls, label] = strength(o);
+      rating.className = `strength ${cls}`;
+      rating.textContent = label;
+    } catch (error) {
+      say(error.message, true);
+    }
+  }
+
+  const copyClose = iconButton("copy", "Copy and close", "pill primary", () => {
+    navigator.clipboard.writeText(password).then(() => window.close(), () => say("Could not copy", true));
+  });
+  const again = iconButton("refresh", "", "pill", regenerate, "Another password");
+  const save = iconButton("plus", "Save as login", "pill", () => newLogin(password));
+  const tools = el("div", "gen-tools");
+  tools.append(copyClose, again, save);
+
+  const options = el("div", "card");
+  const option = (label, control) => {
+    const line = el("label", "option");
+    line.append(el("span", "", label), control);
+    return line;
+  };
+  const toggle = (key) => {
+    const box = el("input");
+    box.type = "checkbox";
+    box.checked = o[key];
+    box.addEventListener("change", () => {
+      o[key] = box.checked;
+      regenerate();
+    });
+    return box;
+  };
+  const slider = (key, min, max, unit) => {
+    const wrap = el("span", "", "");
+    wrap.style.cssText = "display:flex;align-items:center;gap:10px;flex:1;justify-content:flex-end";
+    const range = el("input");
+    Object.assign(range, { type: "range", min, max, value: o[key] });
+    const count = el("span", "", `${o[key]} ${unit}`);
+    count.style.minWidth = "88px";
+    let timer = null;
+    range.addEventListener("input", () => {
+      o[key] = Number(range.value);
+      count.textContent = `${o[key]} ${unit}`;
+      clearTimeout(timer);
+      timer = setTimeout(regenerate, 90);
+    });
+    wrap.append(range, count);
+    return wrap;
+  };
+  function fill() {
+    const type = el("select");
+    for (const [value, label] of [["random", "Random password"], ["memorable", "Memorable password"]]) {
+      const choice = el("option", "", label);
+      choice.value = value;
+      choice.selected = o.kind === value;
+      type.append(choice);
+    }
+    type.addEventListener("change", () => {
+      o.kind = type.value;
+      fill();
+      regenerate();
+    });
+    const lines = [option("Type", type)];
+    if (o.kind === "memorable") {
+      lines.push(
+        option("Words", slider("words", 3, 10, "words")),
+        option("Capitalise", toggle("capitalize")),
+        option("Include a number", toggle("number")),
+      );
+    } else {
+      lines.push(
+        option("Length", slider("length", 8, 64, "characters")),
+        option("Numbers (0-9)", toggle("digits")),
+        option("Special characters (!&*)", toggle("symbols")),
+      );
+    }
+    options.replaceChildren(...lines);
+  }
+  fill();
+  const header = head("Password generator", "", ["Nothing is saved unless you save it"]);
+  const badge = el("div", "avatar large");
+  badge.innerHTML = icon("key");
+  header.firstChild.replaceWith(badge);
+  setPane(header, shownPassword, rating, tools, options);
+  await regenerate();
+  copyClose.focus();
+}
+
+async function newLogin(password = "") {
   shown = null;
   setPane(el("div", "note", "Loading vaults…"));
   try {
@@ -491,7 +653,7 @@ async function newLogin() {
         tags: [],
         urls: origin ? [{ href: origin, primary: true }] : [],
         sections: [],
-        fields: [],
+        fields: password ? [{ id: "password", type: "CONCEALED", purpose: "PASSWORD", label: "password", value: password }] : [],
       },
       vaults,
     );
@@ -730,6 +892,12 @@ async function start() {
   document.getElementById("brand").innerHTML = MARK;
   document.getElementById("search-icon").innerHTML = icon("search");
   document.getElementById("new").innerHTML = icon("plus");
+  for (const [id, glyph, label] of [["new-login", "user", "Login"], ["new-password", "key", "Password"]]) {
+    const entry = document.getElementById(id);
+    const chip = el("span", "chip");
+    chip.innerHTML = icon(glyph);
+    entry.append(chip, label);
+  }
   document.getElementById("settings").innerHTML = icon("settings");
   clear.innerHTML = icon("close");
   [tab] = await chrome.tabs.query({ active: true, currentWindow: true });

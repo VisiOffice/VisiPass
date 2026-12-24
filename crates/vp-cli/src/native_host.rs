@@ -114,7 +114,15 @@ fn handle(message: &Value) -> Result<Value, Failure> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         }),
-        "generate" => client::call(Request::BrowserGenerate),
+        "generate" => client::call(Request::BrowserGenerate {
+            recipe: match message.get("recipe") {
+                Some(recipe) => Some(
+                    serde_json::from_value(recipe.clone())
+                        .map_err(|_| Failure::new("Not a password recipe VisiPass knows"))?,
+                ),
+                None => None,
+            },
+        }),
         "vaults" => client::call(Request::BrowserVaults),
         "save" => client::call(Request::BrowserSave {
             url: required("url")?,
