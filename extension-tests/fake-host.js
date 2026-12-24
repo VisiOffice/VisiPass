@@ -9,6 +9,14 @@ chrome.runtime.sendNativeMessage = (_host, message, reply) => {
     vaults: { vaults: [{ id: "fixture", name: "Fixture" }] },
     save: { id: "test", vault: "fixture", vaultName: "Fixture", title: "Fixture" },
     match: { logins: [login] },
+    search: { logins: [login] },
+    item: {
+      id: "test", title: "Fixture", category: "LOGIN", vault: { id: "fixture", name: "Fixture" },
+      fields: [
+        { id: "username", purpose: "USERNAME", value: "tester" },
+        { id: "password", purpose: "PASSWORD", type: "CONCEALED", value: "fixture-password" },
+      ],
+    },
     theme: { background: "#223344", foreground: "#ddeeff" },
     fill: { username: "tester", password: "fixture-password", totp: "123456" },
     passkeys: { passkeys: [{ credential_id: "fixture", user_name: "tester" }] },

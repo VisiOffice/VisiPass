@@ -268,7 +268,8 @@ function row(iconName, label, text, { hidden = false, link = null } = {}) {
   const tools = el("div", "actions");
   if (hidden) {
     let visible = false;
-    const eye = iconButton("eye", "", "iconbtn", () => {
+    const eye = iconButton("eye", "", "iconbtn", (e) => {
+      e.stopPropagation();
       visible = !visible;
       shownValue.textContent = visible ? text : dots;
       eye.innerHTML = icon(visible ? "eyeOff" : "eye");
@@ -276,8 +277,21 @@ function row(iconName, label, text, { hidden = false, link = null } = {}) {
     }, "Show");
     tools.append(eye);
   }
-  if (!link) tools.append(iconButton("copy", "", "iconbtn", (e) => copy(text, e.currentTarget), "Copy"));
   box.append(body, tools);
+  if (!link) {
+    const copyButton = iconButton("copy", "", "iconbtn", (e) => {
+      e.stopPropagation();
+      copy(text, e.currentTarget);
+    }, "Copy");
+    tools.append(copyButton);
+    // Anywhere on the row copies, as Proton Pass does; not when text was
+    // being selected.
+    box.classList.add("copyable");
+    box.title = `Click to copy ${label.toLowerCase()}`;
+    box.addEventListener("click", () => {
+      if (!String(getSelection() || "")) copy(text, copyButton);
+    });
+  }
   return box;
 }
 

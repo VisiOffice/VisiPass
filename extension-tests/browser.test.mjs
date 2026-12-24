@@ -262,6 +262,31 @@ test("unpacked VisiPass extension", async (t) => {
     await saved("right-name");
   });
 
+  await t.test("the popup copies a field from anywhere on its row, without showing it", async () => {
+    const id = new URL(worker.url()).host;
+    const popup = await context.newPage();
+    try {
+      // The popup talks to the host itself: give it the same fake.
+      await popup.addInitScript({ path: new URL("fake-host.js", import.meta.url).pathname });
+      await popup.addInitScript(() => {
+        window.copied = [];
+        navigator.clipboard.writeText = async (text) => { window.copied.push(text); };
+      });
+      await popup.goto(`chrome-extension://${id}/popup.html`);
+      await popup.locator("#search").fill("fixture");
+      const password = popup.locator(".field", { hasText: "Password" });
+      await password.locator(".label").click();
+      assert.deepEqual(await popup.evaluate(() => window.copied), ["fixture-password"]);
+      assert.equal(await password.locator(".value").textContent(), "•".repeat(12));
+      // Show reveals without copying; the username row copies its own value.
+      await password.locator("button[title=Show]").click();
+      await popup.locator(".field", { hasText: "Username" }).locator(".value").click();
+      assert.deepEqual(await popup.evaluate(() => window.copied), ["fixture-password", "tester"]);
+    } finally {
+      await popup.close();
+    }
+  });
+
   await t.test("passkey card accepts a trusted cancel in the active modal", async () => {
     await fixture('<dialog id="first"><button>First</button></dialog><dialog id="second"><button>Second</button></dialog>');
     await page.evaluate(() => {
