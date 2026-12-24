@@ -53,6 +53,12 @@ struct ContextMenu {
     at: gpui::Point<gpui::Pixels>,
 }
 
+/// The menu a right-click on a vault in the sidebar opens.
+struct VaultMenu {
+    vault: VaultRef,
+    at: gpui::Point<gpui::Pixels>,
+}
+
 pub struct VisiPassApp {
     theme: Theme,
     client: Arc<Client>,
@@ -97,6 +103,11 @@ pub struct VisiPassApp {
     conflicts_revealed: HashMap<String, Instant>,
     /// The name field for a new vault, while the human is typing one.
     new_vault: Option<Entity<TextInput>>,
+    vault_context: Option<VaultMenu>,
+    /// "Release old names" was pressed once; the next press releases.
+    confirm_release: bool,
+    /// The vault being renamed in place, and its name field.
+    renaming: Option<(String, Entity<TextInput>)>,
 }
 
 const DUPLICATES_PAGE: usize = 40;
@@ -162,8 +173,9 @@ impl VisiPassApp {
             InputEvent::Submit => this.open_cursor(cx),
             InputEvent::Cancel => {
                 // Esc: close a menu first, then clear the search to start over.
-                if this.context.is_some() {
+                if this.context.is_some() || this.vault_context.is_some() {
                     this.context = None;
+                    this.vault_context = None;
                 } else if this.menu.is_some() {
                     this.menu = None;
                 } else if !input.read(cx).text().is_empty() {
@@ -213,6 +225,9 @@ impl VisiPassApp {
             busy_since: None,
             confirm_archive: false,
             new_vault: None,
+            vault_context: None,
+            confirm_release: false,
+            renaming: None,
             grants: Vec::new(),
             log: Vec::new(),
             duplicates: None,
@@ -580,6 +595,182 @@ impl VisiPassApp {
                 this.reload(cx);
             },
         );
+    }
+
+    /// Turns the vault's row into its name field, filled with the name.
+    fn start_rename_vault(&mut self, vault: VaultRef, window: &mut Window, cx: &mut Context<Self>) {
+        self.vault_context = None;
+        let input = cx.new(|cx| TextInput::new(self.theme.clone(), "Vault name", cx));
+        input.update(cx, |input, cx| input.set_text(&vault.name, cx));
+        let (id, old) = (vault.id.clone(), vault.name.clone());
+        cx.subscribe(
+            &input,
+            move |this, input, event: &InputEvent, cx| match event {
+                InputEvent::Submit => {
+                    let name = input.read(cx).text().trim().to_string();
+                    if name.is_empty() || name == old {
+                        this.renaming = None;
+                        cx.notify();
+                    } else {
+                        this.rename_vault(id.clone(), name, cx);
+                    }
+                }
+                InputEvent::Cancel => {
+                    this.renaming = None;
+                    cx.notify();
+                }
+                InputEvent::Changed => {}
+            },
+        )
+        .detach();
+        window.focus(&input.read(cx).focus_handle(cx), cx);
+        self.renaming = Some((vault.id, input));
+        cx.notify();
+    }
+
+    /// Renaming in the app is the human's own act, like creating a vault.
+    /// The old name keeps reaching the vault until released.
+    fn rename_vault(&mut self, id: String, name: String, cx: &mut Context<Self>) {
+        self.request(
+            Request::RenameVault { vault: id, name },
+            cx,
+            |this, value, cx| {
+                this.renaming = None;
+                let name = value["vault"]["name"].as_str().unwrap_or_default();
+                this.toast = Some((
+                    format!("Renamed to \"{name}\". References using the old name still work."),
+                    Instant::now() + Duration::from_secs(5),
+                ));
+                this.reload(cx);
+            },
+        );
+    }
+
+    /// Frees the vault's old names; the first press asks, the second releases.
+    fn release_vault_names(&mut self, vault: VaultRef, cx: &mut Context<Self>) {
+        if !self.confirm_release {
+            self.confirm_release = true;
+            cx.notify();
+            return;
+        }
+        self.confirm_release = false;
+        self.vault_context = None;
+        self.request(
+            Request::ReleaseVaultNames { vault: vault.id },
+            cx,
+            |this, value, cx| {
+                let released: Vec<&str> = value["released"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                let text = if released.is_empty() {
+                    "This vault keeps no old names.".to_string()
+                } else {
+                    let names = released
+                        .iter()
+                        .map(|n| format!("\"{n}\""))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("Released {names}. References using them no longer reach this vault.")
+                };
+                this.toast = Some((text, Instant::now() + Duration::from_secs(5)));
+                this.reload(cx);
+            },
+        );
+    }
+
+    fn render_vault_menu(&self, menu: &VaultMenu, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.clone();
+        let entry = |key: &str, glyph: Option<Icon>, label: String, danger: bool| {
+            div()
+                .id(gpui::ElementId::Name(format!("vctx-{key}").into()))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(10.))
+                .py(px(4.))
+                .text_color(if danger { t.danger } else { t.foreground })
+                .cursor_pointer()
+                .hover(|s| s.bg(alpha(t.foreground, t.controls.hover_fill_alpha)))
+                .child(
+                    div()
+                        .w(px(16.))
+                        .flex()
+                        .when_some(glyph, |d, g| d.child(icon(g, 15.).text_color(t.muted))),
+                )
+                .child(div().flex_1().child(label))
+        };
+        let separator = || div().my(px(4.)).h(px(1.)).bg(t.border);
+        let (rename, release, id) = (
+            menu.vault.clone(),
+            menu.vault.clone(),
+            menu.vault.id.clone(),
+        );
+        let list = div()
+            .flex()
+            .flex_col()
+            .py(px(4.))
+            .child(
+                entry("rename", Some(Icon::Note), "Rename…".into(), false).on_click(cx.listener(
+                    move |this, _, window, cx| this.start_rename_vault(rename.clone(), window, cx),
+                )),
+            )
+            .child(
+                entry(
+                    "release",
+                    None,
+                    if self.confirm_release {
+                        "Press again: old names stop working".into()
+                    } else {
+                        "Release old names…".into()
+                    },
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    // The first press asks; the menu stays open for the second.
+                    this.release_vault_names(release.clone(), cx)
+                })),
+            )
+            .child(separator())
+            .child(
+                entry("id", None, "Copy vault ID".into(), false).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.vault_context = None;
+                        this.copy("vault ID", &id, false, cx);
+                    },
+                )),
+            )
+            .child(
+                entry("new", None, "New vault".into(), false).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.vault_context = None;
+                        this.start_new_vault(window, cx);
+                    },
+                )),
+            );
+        deferred(
+            anchored()
+                .position(menu.at)
+                .snap_to_window_with_margin(px(8.))
+                .child(
+                    div()
+                        .id("vault-menu")
+                        .w(px(250.))
+                        .occlude()
+                        .bg(t.background)
+                        .border_1()
+                        .border_color(t.border)
+                        .rounded(px(t.radius))
+                        .shadow_lg()
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.vault_context = None;
+                            this.confirm_release = false;
+                            cx.notify();
+                        }))
+                        .child(list),
+                ),
+        )
+        .with_priority(2)
     }
 
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
@@ -1037,7 +1228,7 @@ impl VisiPassApp {
         count: Option<usize>,
         filter: Filter,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui::Stateful<gpui::Div> {
         let t = &self.theme;
         let selected = self.filter == filter;
         div()
@@ -1137,15 +1328,35 @@ impl VisiPassApp {
             });
         sidebar = sidebar.child(heading("Vaults"));
         for vault in &self.vaults {
+            if let Some((_, input)) = self.renaming.as_ref().filter(|(id, _)| id == &vault.id) {
+                sidebar = sidebar.child(div().px(px(4.)).py(px(2.)).child(input.clone()));
+                continue;
+            }
             let count = self.items.iter().filter(|i| i.vault.id == vault.id).count();
-            sidebar = sidebar.child(self.nav_row(
-                format!("vault-{}", vault.id),
-                Icon::Vault,
-                vault.name.clone(),
-                Some(count),
-                Filter::Vault(vault.id.clone()),
-                cx,
-            ));
+            let menu_vault = vault.clone();
+            sidebar = sidebar.child(
+                self.nav_row(
+                    format!("vault-{}", vault.id),
+                    Icon::Vault,
+                    vault.name.clone(),
+                    Some(count),
+                    Filter::Vault(vault.id.clone()),
+                    cx,
+                )
+                .on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        this.menu = None;
+                        this.context = None;
+                        this.confirm_release = false;
+                        this.vault_context = Some(VaultMenu {
+                            vault: menu_vault.clone(),
+                            at: event.position,
+                        });
+                        cx.notify();
+                    }),
+                ),
+            );
         }
         sidebar = match &self.new_vault {
             Some(input) => sidebar.child(div().px(px(4.)).py(px(2.)).child(input.clone())),
@@ -1167,6 +1378,9 @@ impl VisiPassApp {
             ),
         };
         sidebar
+            .when_some(self.vault_context.as_ref(), |d, menu| {
+                d.child(self.render_vault_menu(menu, cx))
+            })
             .child(div().flex_1().min_h(px(12.)))
             .when(!self.conflicts.is_empty(), |d| {
                 d.child(self.nav_row(
@@ -2818,8 +3032,9 @@ impl Render for VisiPassApp {
             .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
                 if this.show_help {
                     this.show_help = false;
-                } else if this.context.is_some() {
+                } else if this.context.is_some() || this.vault_context.is_some() {
                     this.context = None;
+                    this.vault_context = None;
                 } else if this.menu.is_some() {
                     this.menu = None;
                 } else {

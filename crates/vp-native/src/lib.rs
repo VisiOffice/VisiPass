@@ -228,9 +228,35 @@ struct StoredPasskey {
     key: Secret,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct VaultAttrs {
     name: String,
+    /// Names the vault had, newest first: references using them still reach
+    /// it, and no other vault may take them until released.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous: Vec<String>,
+    /// When the name last changed here (ms); sync keeps the later change.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    changed: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Old names a vault keeps reserved, at most.
+const PREVIOUS_NAMES: usize = 8;
+
+/// For [`Store::set_attrs_stamp`]: a vault attribute's `changed`.
+fn attrs_stamp(attrs: &[u8]) -> u64 {
+    serde_json::from_slice::<VaultAttrs>(attrs).map_or(0, |a| a.changed)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn overview_of(item: &Item) -> Overview {
@@ -328,10 +354,13 @@ struct Entry {
 struct Opened {
     unlocked: Unlocked,
     vaults: Vec<VaultRef>,
+    /// Old names still reserved: (name, vault ID).
+    aliases: Vec<(String, String)>,
     entries: Vec<Entry>,
 }
 
 impl Opened {
+    /// By ID, then current name, then a name the vault used to have.
     fn vault(&self, name_or_id: &str) -> Result<&VaultRef, Failure> {
         self.vaults
             .iter()
@@ -341,7 +370,47 @@ impl Opened {
                     .iter()
                     .find(|v| v.name.eq_ignore_ascii_case(name_or_id))
             })
+            .or_else(|| {
+                let (_, id) = self
+                    .aliases
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(name_or_id))?;
+                self.vaults.iter().find(|v| &v.id == id)
+            })
             .ok_or_else(|| Failure::new(format!("No vault named {name_or_id}")))
+    }
+
+    /// Refuses `name` for a vault other than `except`: another vault has it
+    /// now, or had it and keeps it reserved.
+    fn name_free(&self, name: &str, except: Option<&str>) -> Result<(), Failure> {
+        if name.is_empty() {
+            return Err(Failure::new("A vault needs a name"));
+        }
+        let other = |id: &str| except != Some(id);
+        if self
+            .vaults
+            .iter()
+            .any(|v| other(&v.id) && v.name.eq_ignore_ascii_case(name))
+        {
+            return Err(Failure::new(format!(
+                "A vault named \"{name}\" already exists"
+            )));
+        }
+        if let Some((old, id)) = self
+            .aliases
+            .iter()
+            .find(|(old, id)| other(id) && old.eq_ignore_ascii_case(name))
+        {
+            let now = self
+                .vaults
+                .iter()
+                .find(|v| &v.id == id)
+                .map_or("another vault", |v| v.name.as_str());
+            return Err(Failure::new(format!(
+                "\"{old}\" was the old name of the vault now called \"{now}\", and references using it still reach that vault. Choose another name, or release its old names in that vault's menu"
+            )));
+        }
+        Ok(())
     }
 
     fn entry(&self, vault_id: &str, title_or_id: &str) -> Result<&Entry, Failure> {
@@ -1071,7 +1140,7 @@ impl<U: Unlock> NativeBackend<U> {
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
             let paths = &inner.paths;
-            let (store, unlocked) = Store::create(
+            let (mut store, unlocked) = Store::create(
                 &paths.vault,
                 &paths.sequence,
                 password.expose(),
@@ -1079,11 +1148,13 @@ impl<U: Unlock> NativeBackend<U> {
                 inner.params,
             )
             .map_err(failure)?;
+            store.set_attrs_stamp(attrs_stamp);
             let mut state = inner.state();
             state.store = Some(store);
             state.opened_with_password(Opened {
                 unlocked,
                 vaults: Vec::new(),
+                aliases: Vec::new(),
                 entries: Vec::new(),
             });
             Ok::<_, Failure>(())
@@ -1242,7 +1313,9 @@ impl<U: Unlock> NativeBackend<U> {
                 ));
             }
             let paths = &self.inner.paths;
-            state.store = Some(Store::open(&paths.vault, &paths.sequence).map_err(failure)?);
+            let mut store = Store::open(&paths.vault, &paths.sequence).map_err(failure)?;
+            store.set_attrs_stamp(attrs_stamp);
+            state.store = Some(store);
         }
         Ok(false)
     }
@@ -1432,6 +1505,7 @@ impl<U: Unlock> NativeBackend<U> {
                         &vault.id,
                         &encode(&VaultAttrs {
                             name: vault.name.clone(),
+                            ..Default::default()
                         }),
                     )
                     .map_err(failure)?;
@@ -1485,18 +1559,19 @@ impl<U: Unlock> NativeBackend<U> {
 
 /// Decrypts every overview after unlock, to build the search index (§7.2).
 fn load(store: &Store, unlocked: Unlocked) -> Result<Opened, Failure> {
-    let (vaults, entries) = index(store, &unlocked)?;
+    let (vaults, aliases, entries) = index(store, &unlocked)?;
     Ok(Opened {
         unlocked,
         vaults,
+        aliases,
         entries,
     })
 }
 
 /// Every vault and one entry per item. An item in conflict shows its most
 /// recently updated revision and keeps the others beside it.
-fn index(store: &Store, unlocked: &Unlocked) -> Result<(Vec<VaultRef>, Vec<Entry>), Failure> {
-    let mut vaults = Vec::new();
+fn index(store: &Store, unlocked: &Unlocked) -> Result<Indexed, Failure> {
+    let mut named = Vec::new();
     let mut entries: Vec<Entry> = Vec::new();
     for (vault_id, attrs) in store.vaults(unlocked).map_err(failure)? {
         let attrs: VaultAttrs = decode(&attrs)?;
@@ -1522,18 +1597,60 @@ fn index(store: &Store, unlocked: &Unlocked) -> Result<(Vec<VaultRef>, Vec<Entry
                 }),
             }
         }
-        vaults.push(VaultRef {
-            id: vault_id,
-            name: attrs.name,
-        });
+        named.push((vault_id, attrs));
     }
-    Ok((vaults, entries))
+    let (vaults, aliases) = names(named);
+    Ok((vaults, aliases, entries))
+}
+
+type Indexed = (Vec<VaultRef>, Vec<(String, String)>, Vec<Entry>);
+
+/// Each vault's name, and the old names vaults keep reserved. Two devices can
+/// give one name to two vaults (or one vault's old name to another) before
+/// they sync: the vault named later shows with a number ("Personal 2"), the
+/// same on every device, so a name never reaches two vaults.
+fn names(mut named: Vec<(String, VaultAttrs)>) -> (Vec<VaultRef>, Vec<(String, String)>) {
+    let aliases: Vec<(String, String)> = named
+        .iter()
+        .flat_map(|(id, a)| a.previous.iter().map(move |p| (p.clone(), id.clone())))
+        .collect();
+    named.sort_by(|(a_id, a), (b_id, b)| (a.changed, a_id).cmp(&(b.changed, b_id)));
+    let mut vaults: Vec<VaultRef> = Vec::new();
+    for (id, attrs) in named {
+        let taken = |name: &str| {
+            vaults.iter().any(|v| v.name.eq_ignore_ascii_case(name))
+                || aliases
+                    .iter()
+                    .any(|(old, holder)| holder != &id && old.eq_ignore_ascii_case(name))
+        };
+        let mut name = attrs.name.clone();
+        let mut n = 2;
+        while taken(&name) {
+            name = format!("{} {n}", attrs.name);
+            n += 1;
+        }
+        vaults.push(VaultRef { id, name });
+    }
+    vaults.sort_by(|a, b| a.id.cmp(&b.id));
+    (vaults, aliases)
+}
+
+/// A vault's attributes as stored (its own name, not the one it shows under).
+fn stored_attrs(store: &Store, opened: &Opened, vault_id: &str) -> Result<VaultAttrs, Failure> {
+    let (_, attrs) = store
+        .vaults(&opened.unlocked)
+        .map_err(failure)?
+        .into_iter()
+        .find(|(id, _)| id == vault_id)
+        .ok_or_else(|| Failure::new(format!("No vault {vault_id}")))?;
+    decode(&attrs)
 }
 
 /// After sync changed the vault underneath.
 fn reindex(store: &Store, opened: &mut Opened) -> Result<(), Failure> {
-    let (vaults, entries) = index(store, &opened.unlocked)?;
+    let (vaults, aliases, entries) = index(store, &opened.unlocked)?;
     opened.vaults = vaults;
+    opened.aliases = aliases;
     opened.entries = entries;
     Ok(())
 }
@@ -1752,13 +1869,6 @@ fn load_settings(path: &std::path::Path) -> Settings {
         .unwrap_or_default()
 }
 
-fn in_scope(scope: &Scope, vault: &VaultRef) -> bool {
-    scope
-        .vault
-        .as_deref()
-        .is_none_or(|v| v == vault.id || v.eq_ignore_ascii_case(&vault.name))
-}
-
 impl<U: Unlock> Backend for NativeBackend<U> {
     fn name(&self) -> &'static str {
         "visipass"
@@ -1767,16 +1877,18 @@ impl<U: Unlock> Backend for NativeBackend<U> {
     async fn list(&self, scope: &Scope) -> Result<Vec<Listed>, Failure> {
         let scope = scope.clone();
         self.with(move |_, opened| {
-            if let Some(v) = scope.vault.as_deref() {
-                opened.vault(v)?;
-            }
+            // By ID, name or old name, resolved once.
+            let only = match scope.vault.as_deref() {
+                Some(v) => Some(opened.vault(v)?.id.clone()),
+                None => None,
+            };
             Ok(opened
                 .entries
                 .iter()
                 .filter(|e| !e.overview.archived)
                 .filter_map(|e| {
                     let vault = opened.vaults.iter().find(|v| v.id == e.vault_id)?;
-                    in_scope(&scope, vault).then(|| Listed {
+                    only.as_ref().is_none_or(|id| id == &vault.id).then(|| Listed {
                         summary: ItemSummary {
                             id: e.item_id.clone(),
                             title: e.overview.title.clone(),
@@ -1953,15 +2065,7 @@ impl<U: Unlock> Backend for NativeBackend<U> {
     async fn create_vault(&self, name: &str) -> Result<VaultRef, Failure> {
         let name = name.trim().to_string();
         self.with(move |store, opened| {
-            if opened
-                .vaults
-                .iter()
-                .any(|v| v.name.eq_ignore_ascii_case(&name))
-            {
-                return Err(Failure::new(format!(
-                    "A vault named \"{name}\" already exists"
-                )));
-            }
+            opened.name_free(&name, None)?;
             let vault = VaultRef { id: new_id(), name };
             store
                 .create_vault(
@@ -1969,11 +2073,73 @@ impl<U: Unlock> Backend for NativeBackend<U> {
                     &vault.id,
                     &encode(&VaultAttrs {
                         name: vault.name.clone(),
+                        previous: Vec::new(),
+                        changed: now_ms(),
                     }),
                 )
                 .map_err(failure)?;
             opened.vaults.push(vault.clone());
             Ok(vault)
+        })
+        .await
+    }
+
+    async fn rename_vault(&self, vault: &str, name: &str) -> Result<VaultRef, Failure> {
+        let (vault, name) = (vault.to_string(), name.trim().to_string());
+        self.with(move |store, opened| {
+            let shown = opened.vault(&vault)?.clone();
+            opened.name_free(&name, Some(&shown.id))?;
+            let mut attrs = stored_attrs(store, opened, &shown.id)?;
+            if attrs.name == name && shown.name == name {
+                return Ok(shown);
+            }
+            let mut previous = vec![attrs.name.clone()];
+            if shown.name != attrs.name {
+                previous.push(shown.name.clone());
+            }
+            previous.append(&mut attrs.previous);
+            let mut kept: Vec<String> = Vec::new();
+            for old in previous {
+                if !old.eq_ignore_ascii_case(&name)
+                    && !kept.iter().any(|k| k.eq_ignore_ascii_case(&old))
+                {
+                    kept.push(old);
+                }
+            }
+            kept.truncate(PREVIOUS_NAMES);
+            attrs.name = name;
+            attrs.previous = kept;
+            attrs.changed = now_ms().max(attrs.changed + 1);
+            store
+                .set_vault_attrs(&mut opened.unlocked, &shown.id, &encode(&attrs))
+                .map_err(failure)?;
+            reindex(store, opened)?;
+            let renamed = opened.vault(&shown.id)?.clone();
+            if !renamed.name.eq_ignore_ascii_case(&attrs.name) {
+                return Err(Failure::new(
+                    "The vault was renamed, but shows under another name; check the vault list",
+                ));
+            }
+            Ok(renamed)
+        })
+        .await
+    }
+
+    async fn release_vault_names(&self, vault: &str) -> Result<Vec<String>, Failure> {
+        let vault = vault.to_string();
+        self.with(move |store, opened| {
+            let id = opened.vault(&vault)?.id.clone();
+            let mut attrs = stored_attrs(store, opened, &id)?;
+            if attrs.previous.is_empty() {
+                return Ok(Vec::new());
+            }
+            let released = std::mem::take(&mut attrs.previous);
+            attrs.changed = now_ms().max(attrs.changed + 1);
+            store
+                .set_vault_attrs(&mut opened.unlocked, &id, &encode(&attrs))
+                .map_err(failure)?;
+            reindex(store, opened)?;
+            Ok(released)
         })
         .await
     }
@@ -3005,5 +3171,51 @@ impl<U: Unlock> NativeBackend<U> {
             save_replacing(store, opened, &vault, &item_id, overview, d, &heads)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attrs(name: &str, previous: &[&str], changed: u64) -> VaultAttrs {
+        VaultAttrs {
+            name: name.into(),
+            previous: previous.iter().map(|p| p.to_string()).collect(),
+            changed,
+        }
+    }
+
+    #[test]
+    fn a_name_two_devices_gave_two_vaults_goes_to_the_earlier_one() {
+        let shown = |named: Vec<(String, VaultAttrs)>| {
+            let (vaults, _) = names(named);
+            vaults
+                .into_iter()
+                .map(|v| (v.id, v.name))
+                .collect::<Vec<_>>()
+        };
+        let both = vec![
+            ("b".to_string(), attrs("Personal", &[], 20)),
+            ("a".to_string(), attrs("personal", &[], 10)),
+        ];
+        assert_eq!(
+            shown(both),
+            [
+                ("a".into(), "personal".into()),
+                ("b".into(), "Personal 2".into())
+            ]
+        );
+        // Another vault's old name counts as taken; the holder's own does not.
+        let reserved = vec![
+            ("a".to_string(), attrs("Home", &["Work"], 10)),
+            ("b".to_string(), attrs("Work", &[], 0)),
+        ];
+        assert_eq!(
+            shown(reserved),
+            [("a".into(), "Home".into()), ("b".into(), "Work 2".into())]
+        );
+        let unchanged = vec![("a".to_string(), attrs("Work", &["Work"], 10))];
+        assert_eq!(shown(unchanged), [("a".into(), "Work".into())]);
     }
 }

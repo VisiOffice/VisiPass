@@ -423,6 +423,10 @@ fn assess(request: &Request, requester: &Requester) -> Assessment {
         Request::Item { id, .. }
         | Request::Archive { id, .. }
         | Request::SetFavorite { id, .. } => none(Some(id.clone())),
+        Request::RenameVault { vault, name } => {
+            none(Some(format!("rename vault {vault} to {name}")))
+        }
+        Request::ReleaseVaultNames { vault } => none(Some(format!("release old names of {vault}"))),
         Request::Duplicates { .. } => none(None),
         Request::MergeItems { merges } => none(Some(format!(
             "keep {}, archive {}",
@@ -2056,6 +2060,30 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                 self.backend.set_favorite(&id, &vault, favorite).await?;
                 Ok(json!({ "id": id, "favorite": favorite }))
             }
+            Request::RenameVault { vault, name } => {
+                let name = name.trim();
+                vault_name_ok(name)?;
+                let vault = self.backend.rename_vault(&vault, name).await?;
+                Ok(json!({ "renamed": true, "vault": { "id": vault.id, "name": vault.name } }))
+            }
+            Request::ReleaseVaultNames { vault } => {
+                let released = self.backend.release_vault_names(&vault).await?;
+                // A released name may go to another vault: standing permissions
+                // that named it must not follow it there.
+                let grants = self
+                    .grants()
+                    .forget_vault_names(&released)
+                    .map_err(|_| Failure::new("Could not save the grants file"))?;
+                let tokens = self
+                    .tokens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .forget_vault_names(&released)
+                    .map_err(|_| Failure::new("Could not save the tokens file"))?;
+                Ok(
+                    json!({ "released": released, "grantsRevoked": grants, "tokensNarrowed": tokens }),
+                )
+            }
             Request::Duplicates { scope } => self.duplicates(&scope).await,
             Request::MergeItems { merges } => self.merge_items(merges).await,
             Request::RequestSecret {
@@ -2404,14 +2432,7 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
             }
             Request::CreateVault { name, .. } => {
                 let name = name.trim();
-                if name.is_empty()
-                    || name.chars().count() > 100
-                    || name.chars().any(char::is_control)
-                {
-                    return Err(Failure::new(
-                        "A vault name needs 1 to 100 characters and no control characters",
-                    ));
-                }
+                vault_name_ok(name)?;
                 if self
                     .backend
                     .vaults(None)
@@ -2771,6 +2792,8 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                 | Request::SaveItem { .. }
                 | Request::Archive { .. }
                 | Request::SetFavorite { .. }
+                | Request::RenameVault { .. }
+                | Request::ReleaseVaultNames { .. }
                 | Request::MergeItems { .. }
                 | Request::ResolveConflict { .. }
                 | Request::SyncJoin { .. }
@@ -3065,4 +3088,15 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
             }
         }
     }
+}
+
+/// A vault name a person typed: 1 to 100 characters, none of them control
+/// characters.
+fn vault_name_ok(name: &str) -> Result<(), Failure> {
+    if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+        return Err(Failure::new(
+            "A vault name needs 1 to 100 characters and no control characters",
+        ));
+    }
+    Ok(())
 }

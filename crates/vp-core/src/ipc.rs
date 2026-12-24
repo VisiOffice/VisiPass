@@ -409,6 +409,17 @@ pub enum Request {
         vault: String,
         favorite: bool,
     },
+    /// Renames a vault (by ID or name). Its old name keeps reaching it until
+    /// released.
+    RenameVault {
+        vault: String,
+        name: String,
+    },
+    /// Frees a vault's old names, so references using them stop reaching it
+    /// and another vault may take them.
+    ReleaseVaultNames {
+        vault: String,
+    },
     /// Logins saved more than once (same site and username), and whether
     /// their passwords agree. Values stay in the daemon.
     Duplicates {
@@ -682,6 +693,8 @@ impl Request {
                 | Request::SaveItem { .. }
                 | Request::Archive { .. }
                 | Request::SetFavorite { .. }
+                | Request::RenameVault { .. }
+                | Request::ReleaseVaultNames { .. }
                 | Request::Duplicates { .. }
                 | Request::MergeItems { .. }
                 | Request::Conflicts
@@ -706,6 +719,8 @@ impl Request {
             Request::SaveItem { .. } => "save-item",
             Request::Archive { .. } => "archive",
             Request::SetFavorite { .. } => "favorite",
+            Request::RenameVault { .. } => "rename-vault",
+            Request::ReleaseVaultNames { .. } => "release-vault-names",
             Request::Duplicates { .. } => "duplicates",
             Request::MergeItems { .. } => "merge",
             Request::Conflicts => "conflicts",

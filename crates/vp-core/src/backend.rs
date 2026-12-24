@@ -48,6 +48,21 @@ pub trait Backend: Send + Sync + 'static {
     /// already in use (ignoring case), so a retry never makes a second one.
     fn create_vault(&self, name: &str) -> impl Future<Output = Result<VaultRef, Failure>> + Send;
 
+    /// Renames a vault (by ID or name) and confirms it. Refuses a name another
+    /// vault has or keeps reserved. In VisiPass's own vault the old name keeps
+    /// reaching the vault, and no other vault may take it, until released.
+    fn rename_vault(
+        &self,
+        vault: &str,
+        name: &str,
+    ) -> impl Future<Output = Result<VaultRef, Failure>> + Send;
+
+    /// Frees the old names a vault keeps reserved, and returns them.
+    fn release_vault_names(
+        &self,
+        vault: &str,
+    ) -> impl Future<Output = Result<Vec<String>, Failure>> + Send;
+
     /// One item with its values. Human surfaces only.
     fn item(&self, id: &str, vault: &str) -> impl Future<Output = Result<Item, Failure>> + Send;
 

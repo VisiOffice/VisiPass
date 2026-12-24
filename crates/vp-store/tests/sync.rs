@@ -346,3 +346,69 @@ fn a_vault_made_on_two_devices_before_they_synced_merges() {
     let y = a.u.heads("V9", "Y")[0];
     assert_eq!(&*a.store.details(&a.u, "V9", "Y", &y).unwrap(), b"from b");
 }
+
+/// Test attributes are `<stamp>:<name>`; plain names are stamped 0.
+fn test_stamp(attrs: &[u8]) -> u64 {
+    std::str::from_utf8(attrs)
+        .ok()
+        .and_then(|s| s.split_once(':'))
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or(0)
+}
+
+impl Device {
+    fn rename(&mut self, attrs: &str) {
+        self.store
+            .set_vault_attrs(&mut self.u, "V1", attrs.as_bytes())
+            .unwrap();
+    }
+
+    fn attrs(&self) -> Vec<u8> {
+        let vaults = self.store.vaults(&self.u).unwrap();
+        vaults.iter().find(|(id, _)| id == "V1").unwrap().1.to_vec()
+    }
+}
+
+#[test]
+fn a_renamed_vault_reaches_the_other_device_and_survives_reopening() {
+    let (mut a, snapshot, record) = Device::first();
+    let mut b = Device::join(&snapshot, &record);
+    b.store.set_attrs_stamp(test_stamp);
+    a.rename("5:Work");
+    assert_eq!(a.attrs(), b"5:Work");
+    let file = a.send();
+    b.apply(&file);
+    assert_eq!(b.attrs(), b"5:Work");
+    let a = a.reopen();
+    let b = b.reopen();
+    assert_eq!(
+        (a.attrs(), b.attrs()),
+        (b"5:Work".to_vec(), b"5:Work".to_vec())
+    );
+}
+
+#[test]
+fn renames_made_on_two_devices_settle_on_the_later_one_on_both() {
+    let (mut a, snapshot, record) = Device::first();
+    let mut b = Device::join(&snapshot, &record);
+    a.store.set_attrs_stamp(test_stamp);
+    b.store.set_attrs_stamp(test_stamp);
+    a.rename("9:Later");
+    b.rename("5:Earlier");
+    let (from_a, from_b) = (a.send(), b.send());
+    a.apply(&from_b);
+    b.apply(&from_a);
+    assert_eq!(a.attrs(), b"9:Later");
+    assert_eq!(b.attrs(), b"9:Later");
+}
+
+#[test]
+fn unstamped_attributes_never_replace_another_devices() {
+    let (mut a, snapshot, record) = Device::first();
+    let mut b = Device::join(&snapshot, &record);
+    b.store.set_attrs_stamp(test_stamp);
+    a.rename("Unstamped");
+    let file = a.send();
+    b.apply(&file);
+    assert_eq!(b.attrs(), b"Private");
+}

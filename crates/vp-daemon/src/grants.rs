@@ -187,6 +187,25 @@ impl Grants {
             .collect()
     }
 
+    /// Revokes every grant naming a released vault name (as a vault, or in a
+    /// reference), so a vault that later takes the name is not covered.
+    /// Returns how many were removed.
+    pub fn forget_vault_names(&mut self, names: &[String]) -> std::io::Result<usize> {
+        let released = |v: &str| names.iter().any(|n| n.eq_ignore_ascii_case(v));
+        let keep = |g: &Grant| {
+            !g.vaults.iter().any(|v| released(v))
+                && !g.refs.iter().any(|r| released(crate::tokens::vault_of(r)))
+        };
+        let before = self.saved.len() + self.tasks.len();
+        self.saved.retain(keep);
+        self.tasks.retain(keep);
+        let removed = before - self.saved.len() - self.tasks.len();
+        if removed > 0 {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
     /// Revokes one grant, or all. Returns how many were removed.
     pub fn revoke(&mut self, id: Option<&str>) -> std::io::Result<usize> {
         let keep = |g: &Grant| id.is_some_and(|id| g.id != id);
@@ -332,5 +351,25 @@ mod tests {
             .unwrap();
         assert_eq!(grants.revoke(Some(&id)).unwrap(), 1);
         assert_eq!(grants.revoke(None).unwrap(), 1);
+    }
+
+    #[test]
+    fn releasing_a_vault_name_revokes_the_grants_that_named_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut grants = Grants::load(dir.path().join("grants.json"));
+        let claude = requester("Claude Code", "/p");
+        let read = need(Operation::Run, &["op://Private/b/c"]);
+        let other = need(Operation::Run, &["op://Work/b/c"]);
+        let mut write = need(Operation::Write, &["create vault private"]);
+        write.vaults = BTreeSet::from(["private".to_string()]);
+        for n in [&read, &other, &write] {
+            grants.record(&claude, n, Decision::Always).unwrap();
+        }
+        assert_eq!(grants.forget_vault_names(&["PRIVATE".into()]).unwrap(), 2);
+        assert!(grants.find(&claude, &read).is_none());
+        assert!(grants.find(&claude, &write).is_none());
+        assert!(grants.find(&claude, &other).is_some());
+        let reloaded = Grants::load(dir.path().join("grants.json"));
+        assert_eq!(reloaded.saved.len(), 1, "saved to disk");
     }
 }

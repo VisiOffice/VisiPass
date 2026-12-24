@@ -629,7 +629,19 @@ and every few minutes).
 - *Change file contents.* `[account_id, device_id, seq, prev, clock, seen, writers, vaults,
   revisions]`. `writers` is the writing device's ID; a revision whose device is not in it is
   refused. `vaults` carries `[vault_id, vk_generation, wrapped_VK, attrs]` for every vault created
-  since the last file or referenced by its revisions, so each file carries the keys to check it.
+  or renamed since the last file or referenced by its revisions, so each file carries the keys to
+  check it.
+- *A renamed vault.* Renaming reseals the vault's attrs under its VK (same generation and
+  `attrs_ad`), updates `attrs_hash` in the signed manifest, and ships the vault in the next change
+  file. The attrs JSON holds `name`, `previous` (old names, at most 8, which still resolve to the
+  vault and which no other vault may take until the person releases them) and `changed` (ms). A
+  device that already has the vault takes the incoming attrs only if their `(changed, plaintext)`
+  is greater than its own; unstamped attrs (`changed` 0, every vault from before renaming) never
+  replace another device's. So renames made on two devices before they synced settle on the same
+  one everywhere. If two vaults end up with one name (or one takes another's old name), the vault
+  named later shows with a number (`Personal 2`), ordered by `(changed, vault_id)`, the same on
+  every device. Releasing old names also revokes the standing grants and narrows the agent tokens
+  that named them, so a vault that later takes one inherits nothing.
   The signature is over `H(header ‖ ciphertext)`.
 - *Outbox.* A change file is committed to an `outbox` table in the same transaction that advances
   the device's log, before anything is written to the folder, and confirmed (deleted) once the
@@ -948,3 +960,6 @@ rotation; §7.5 files; §9 fingerprints; §10 log signing; §11.2, §11.3.
 - 2026-11-14: §11.4 the relay: a tunnel visipassd holds open to `relay.visipass.app`, taken with a
   per-device secret from AK, carrying the same five routes; push notifications with the device
   token sealed from `kem_P`; the invite names the computer.
+- 2026-12-24: §11.1 renaming a vault: attrs resealed and signed, synced as a vault entry with the
+  later `changed` winning; old names stay reserved aliases until released, which also revokes the
+  grants and narrows the tokens that named them.
