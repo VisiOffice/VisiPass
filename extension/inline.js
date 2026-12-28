@@ -466,16 +466,40 @@
   async function useSuggestion(password) {
     renderMenu("Saving the new password in VisiPass…");
     try {
-      const { vaultName, username, passwordLength } = await send({ kind: "page-use-generated", password, username: usernameFor(field) });
+      const change = isChangeForm(field);
+      const { vaultName, username, passwordLength, existing } = await send({
+        kind: "page-use-generated",
+        password,
+        username: change ? "" : usernameFor(field),
+      });
       const fields = inputsIn(scopeOf(field)).filter((i) => i.type === "password" && shown(i));
       for (const f of fields.slice(Math.max(0, fields.indexOf(field)))) setValue(f, password);
       dismissed.add(field);
       suggestion = null;
       closeMenu();
-      renderCard({ status: "saved", title: location.host.replace(/^www\./, ""), saved: vaultName, generated: true, username, passwordLength });
+      renderCard({
+        status: "saved",
+        title: location.host.replace(/^www\./, ""),
+        saved: vaultName,
+        generated: true,
+        username,
+        passwordLength,
+        existing: existing || [],
+        // On a change-password form, updating the saved login is what's wanted.
+        updating: change && existing?.length > 0,
+      });
     } catch (error) {
       renderMenu(error.message, true);
     }
+  }
+
+  // A form that changes a password: a current password beside the new one.
+  function isChangeForm(target) {
+    const passwords = inputsIn(scopeOf(target)).filter((i) => i.type === "password" && shown(i));
+    if (passwords.length >= 3 && passwords.indexOf(target) > 0) return true;
+    return passwords.some(
+      (i) => i !== target && (/current-password/.test(i.autocomplete) || /current|old|existing/i.test(hintOf(i))),
+    );
   }
 
   async function show(target) {
@@ -770,7 +794,41 @@
     } else if (c.status === "saved") {
       head.append(c.generated ? "New password saved in VisiPass" : "Saved in VisiPass");
       lines.push(el("div", "line", [c.title, c.saved].filter(Boolean).join(" · ")));
-      if (c.generated) {
+      // Moves the new login to the archive, for a password that won't be used.
+      const discard = button("Discard", false, async () => {
+        box.replaceChildren(head, el("div", "line", "Discarding…"));
+        try {
+          await send({ kind: "page-draft-discard" });
+          closeCard();
+        } catch (error) {
+          renderCard({ status: "error", error: error.message });
+        }
+      });
+      if (c.generated && c.updating) {
+        // A password change: put the new password in the saved login instead.
+        lines.push(el("div", "line", "Changing a saved login's password? Choose it to update it instead of keeping a new login."));
+        const select = el("select");
+        c.existing.forEach((login, i) => {
+          const option = el("option", "", login.username ? `${login.title} — ${login.username}` : login.title);
+          option.value = String(i);
+          select.append(option);
+        });
+        lines.push(select);
+        buttons.append(
+          button("Update login", true, async () => {
+            const login = c.existing[Number(select.value)];
+            box.replaceChildren(head, el("div", "line", "Updating… approve in VisiPass."));
+            try {
+              const result = await send({ kind: "page-draft-update", login: { id: login.id, vault: login.vault } });
+              renderCard({ status: "saved", title: result.title, saved: result.vaultName, username: result.username, passwordLength: c.passwordLength });
+            } catch (error) {
+              renderCard({ status: "error", error: error.message });
+            }
+          }),
+          button("Keep new login", false, () => renderCard({ ...c, updating: false })),
+          discard,
+        );
+      } else if (c.generated) {
         // Check the username now: change it here and VisiPass keeps the change
         // when the form is submitted.
         const user = fields(c.username, c.passwordLength, true);
@@ -785,7 +843,9 @@
               renderCard({ status: "error", error: error.message });
             }
           }),
+          ...(c.existing?.length ? [button("Update a saved login", false, () => renderCard({ ...c, updating: true }))] : []),
           button("Done", false, closeCard),
+          discard,
         );
       } else {
         fields(c.username, c.passwordLength, false);
