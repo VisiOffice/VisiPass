@@ -35,14 +35,14 @@ use zeroize::Zeroizing;
 pub fn plan(from: Option<&str>, specs: &[String]) -> Result<Vec<(String, SecretRef)>, Failure> {
     if specs.is_empty() {
         return Err(Failure::new(
-            "Name the secrets to fetch, e.g. vp kamal-fetch --from \"op://Vault/Item\" RAILS_MASTER_KEY",
+            "Name the secrets to fetch, e.g. vp kamal-fetch --from \"vp://Vault/Item\" RAILS_MASTER_KEY",
         ));
     }
     let from = from.map(|f| f.trim_end_matches('/'));
     if let Some(from) = from
         && !(from.starts_with("op://") || from.starts_with("vp://"))
     {
-        return Err(Failure::new("--from must be an item, e.g. op://Vault/Item"));
+        return Err(Failure::new("--from must be an item, e.g. vp://Vault/Item"));
     }
     let mut planned: Vec<(String, SecretRef)> = Vec::new();
     for spec in specs {
@@ -52,7 +52,7 @@ pub fn plan(from: Option<&str>, specs: &[String]) -> Result<Vec<(String, SecretR
                 Some(from) => (spec.as_str(), format!("{from}/{spec}")),
                 None => {
                     return Err(Failure::new(format!(
-                        "{spec} needs --from \"op://Vault/Item\", or write it as {spec}=op://Vault/Item/field"
+                        "{spec} needs --from \"vp://Vault/Item\", or write it as {spec}=vp://Vault/Item/field"
                     )));
                 }
             },

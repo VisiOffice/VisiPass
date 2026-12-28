@@ -9,7 +9,7 @@ description: Use for any password, API key, token, credential, secret, .env or 1
 
 ## Rules
 
-- Never print, log, summarise or repeat secret values. Pass `op://` references around instead.
+- Never print, log, summarise or repeat secret values. Pass `vp://` references around instead (`op://` references work the same).
 - Batch. One `find` with many queries, one env file with many references: each is one approval.
 - Requests your session makes at the same moment (several `vp run` started together, such as MCP servers) share one approval prompt that lists each; one answer covers them all. Still batch where you can.
 - Add `--purpose "<why>"` to commands that use secrets. The human sees it in the approval prompt.
@@ -32,12 +32,12 @@ Each match appears once as `{ ref, title, kind }`, with `queries` when you asked
 ## Use credentials
 
 ```bash
-vp run --env "OPENAI_API_KEY=op://Personal/OpenAI API Key/credential" --purpose "run the dev server" -- bun run dev
-vp env write .env.tpl "OPENAI_API_KEY=op://Personal/OpenAI API Key/credential" "STRIPE_KEY=op://Work/Stripe API Key/credential"
+vp run --env "OPENAI_API_KEY=vp://Personal/OpenAI API Key/credential" --purpose "run the dev server" -- bun run dev
+vp env write .env.tpl "OPENAI_API_KEY=vp://Personal/OpenAI API Key/credential" "STRIPE_KEY=vp://Work/Stripe API Key/credential"
 vp env run .env.tpl --purpose "integration tests" -- cargo test      # preferred: no plaintext on disk
 vp env resolve .env.tpl --output .env      # only when a real file is required (mode 0600)
-vp inject -i config.tpl.yaml -o config.yaml # fills {{ op://... }} references (mode 0600)
-vp read "op://Personal/OpenAI API Key/credential"   # last resort: prints the value to you
+vp inject -i config.tpl.yaml -o config.yaml # fills {{ vp://... }} references (mode 0600)
+vp read "vp://Personal/OpenAI API Key/credential"   # last resort: prints the value to you
 ```
 
 - `run` and `env run` mask injected values in the command's output as `<vp:NAME>`. Do not use `--no-mask` unless the human asks.
@@ -69,7 +69,7 @@ In `.kamal/secrets`, use one `vp kamal-fetch` and `kamal secrets extract` per se
 `$(op read …)` or `$(vp read …)` per line:
 
 ```sh
-SECRETS=$(vp kamal-fetch --from "op://Vault/Item" RAILS_MASTER_KEY POSTGRES_PASSWORD OTHER=op://Vault2/Item2/field)
+SECRETS=$(vp kamal-fetch --from "vp://Vault/Item" RAILS_MASTER_KEY POSTGRES_PASSWORD OTHER=vp://Vault2/Item2/field)
 RAILS_MASTER_KEY=$(kamal secrets extract RAILS_MASTER_KEY $SECRETS)
 ```
 
@@ -154,7 +154,7 @@ You may list grants and read the log. Revoke a grant only when the human asks.
 
 ## VisiPass's own vault
 
-The human may move from 1Password to VisiPass's own encrypted vault (`vp status` shows `"vault": {"exists": true}`). Nothing changes for you: the same commands work, and `op://` references keep resolving because imported items keep their IDs. When it is locked, your request waits while the human unlocks it.
+The human may move from 1Password to VisiPass's own encrypted vault (`vp status` shows `"vault": {"exists": true}`). Nothing changes for you: the same commands work, new references come back as `vp://`, and `op://` references keep resolving because imported items keep their IDs. When it is locked, your request waits while the human unlocks it.
 
 Never run `vp init`, `vp import`, `vp quick-unlock`, `vp phone pair`, `vp phone remove`, `vp phone unlock on` or `off`, `vp unlock`, `vp auto-lock` with options, `vp emergency-kit`, `vp sync setup`, `vp sync join` or `vp sync off`; they are the human's to run (visipassd refuses `vp quick-unlock on` and the sync ones from an agent). `vp sync setup` and `vp sync join` also take an `s3://bucket[/path]` with `--endpoint` or `--region`; the bucket's keys go in the VisiPass window, never on a command line, so do not ask for them. `vp sync` (status) and `vp sync now` are safe to run and show no values. Never stop, restart or run `vp daemon` yourself, or work around a missing approval window: if approvals cannot be shown, tell the human. You may run `vp lock` when the human asks. With quick unlock on, a locked vault may ask the human for their fingerprint or login password instead of the master password; your request waits the same way. If the human paired a phone (`vp phone list` shows it; safe to run), your approval requests reach the phone as well as this computer, and either may answer; you wait the same way. With phone unlock on (`vp phone unlock` shows it; safe to run), a locked vault is also offered to the phone, and one Face ID there unlocks it and answers your approval together. After a restart, or once its days are over, the human types the master password at the computer or runs `vp unlock` in their own terminal (over SSH from elsewhere); tell them so rather than waiting. If nobody unlocks it in time, the error starts "VisiPass is locked" and names the ways to unlock; pass them on to the human. If requests keep failing because nobody answered the unlock window (the human works on this computer from elsewhere, so it idle-locks after 10 minutes), tell them about `vp auto-lock --minutes 240 --screen-lock off`; `vp auto-lock` alone shows the setting and is safe to run.
 

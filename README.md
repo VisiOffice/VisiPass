@@ -50,8 +50,8 @@ On Omarchy the approval window matches your theme: it reads the palette, the pol
 ## Use
 
 ```sh
-vp find openai stripe                     # op:// references, never values
-vp run --env "OPENAI_API_KEY=op://Personal/OpenAI API Key/credential" -- bun dev
+vp find openai stripe                     # vp:// references, never values
+vp run --env "OPENAI_API_KEY=vp://Personal/OpenAI API Key/credential" -- bun dev
 vp env run .env.tpl -- cargo test         # one approval for every reference in the file
 vp create api-credential --title "OpenAI API Key" --vault Personal --clipboard
 vp request --title "Stripe Live Key" --vault Work   # you paste it; the agent gets a reference
@@ -100,14 +100,14 @@ In `.kamal/secrets`, fetch everything a deploy needs in one request (one approva
 grant), then let Kamal hand each one out:
 
 ```sh
-SECRETS=$(vp kamal-fetch --from "op://Domus/Production Secrets" RAILS_MASTER_KEY POSTGRES_PASSWORD \
-  KAMAL_REGISTRY_PASSWORD=op://Varda/Production/GITHUB_TOKEN)
+SECRETS=$(vp kamal-fetch --from "vp://Domus/Production Secrets" RAILS_MASTER_KEY POSTGRES_PASSWORD \
+  KAMAL_REGISTRY_PASSWORD=vp://Varda/Production/GITHUB_TOKEN)
 RAILS_MASTER_KEY=$(kamal secrets extract RAILS_MASTER_KEY $SECRETS)
 POSTGRES_PASSWORD=$(kamal secrets extract POSTGRES_PASSWORD $SECRETS)
 KAMAL_REGISTRY_PASSWORD=$(kamal secrets extract KAMAL_REGISTRY_PASSWORD $SECRETS)
 ```
 
-A bare name is a field of the `--from` item; `NAME=op://…` takes any other reference. If anything
+A bare name is a field of the `--from` item; `NAME=vp://…` takes any other reference. If anything
 is missing or refused, `vp` prints nothing and `kamal secrets extract` stops the deploy, instead
 of Kamal shipping a blank secret as it does when a `$(op read …)` line fails. A field that is
 empty in the vault stops it too; name each one that may be blank with `--allow-empty NAME`. Values containing

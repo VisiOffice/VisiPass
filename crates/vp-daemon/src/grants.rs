@@ -60,7 +60,12 @@ impl Grant {
             // same agent in the same project asks again.
             && self.task.is_none_or(|t| requester.task == Some(t))
             && self.operations.contains(&need.operation)
-            && need.refs.is_subset(&self.refs)
+            // Needs spell references op://; a grant saved before that may hold vp://.
+            && need.refs.iter().all(|r| {
+                self.refs.contains(r)
+                    || r.strip_prefix("op://")
+                        .is_some_and(|rest| self.refs.contains(&format!("vp://{rest}")))
+            })
             && need.vaults.is_subset(&self.vaults)
     }
 

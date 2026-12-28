@@ -403,6 +403,24 @@ fn run_masks_output_and_a_standing_grant_skips_the_prompt() {
     clean(&again);
     assert_eq!(world.approver.asked(), 1, "covered by the grant");
 
+    // vp:// spells the same reference, so the grant covers it too.
+    let spelled = world.vp(
+        &[
+            "run",
+            "--env",
+            "KEY=vp://Dev/OpenAI API Key/credential",
+            "--",
+            "true",
+        ],
+        None,
+    );
+    assert!(spelled.status.success(), "{}", text(&spelled.stderr));
+    assert_eq!(
+        world.approver.asked(),
+        1,
+        "vp:// is covered by the op:// grant"
+    );
+
     let grants = json(&world.vp(&["grant", "list"], None));
     assert_eq!(grants["grants"].as_array().unwrap().len(), 1);
     assert_eq!(grants["grants"][0]["operations"][0], "run");
@@ -1509,7 +1527,7 @@ fn named_fields_are_pasted_into_one_item_and_replaced_only_when_asked() {
         .as_str()
         .unwrap()
         .to_string();
-    assert!(secret_ref.starts_with("op://"), "{created}");
+    assert!(secret_ref.starts_with("vp://"), "{created}");
     let read = world.vp(&["read", &secret_ref], None);
     assert_eq!(text(&read.stdout).trim(), "ses-secret-value-1");
 

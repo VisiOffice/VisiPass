@@ -329,9 +329,9 @@ fn failure(e: vp_store::Error) -> Failure {
 fn reference(vault_id: &str, item_id: &str, field: &Field) -> String {
     match field.section.as_ref().and_then(|s| s.id.as_deref()) {
         Some(section) if !section.is_empty() => {
-            format!("op://{vault_id}/{item_id}/{section}/{}", field.id)
+            format!("vp://{vault_id}/{item_id}/{section}/{}", field.id)
         }
-        _ => format!("op://{vault_id}/{item_id}/{}", field.id),
+        _ => format!("vp://{vault_id}/{item_id}/{}", field.id),
     }
 }
 
@@ -1874,6 +1874,10 @@ impl<U: Unlock> Backend for NativeBackend<U> {
         "visipass"
     }
 
+    fn scheme(&self) -> &'static str {
+        "vp"
+    }
+
     async fn list(&self, scope: &Scope) -> Result<Vec<Listed>, Failure> {
         let scope = scope.clone();
         self.with(move |_, opened| {
@@ -2046,7 +2050,7 @@ impl<U: Unlock> Backend for NativeBackend<U> {
                 },
             )?;
             Ok(Receipt {
-                reference: format!("op://{}/{id}/credential", vault.id),
+                reference: format!("vp://{}/{id}/credential", vault.id),
                 id,
                 title,
                 vault: vault.name,
@@ -2247,7 +2251,7 @@ impl<U: Unlock> Backend for NativeBackend<U> {
                 id: item_id.clone(),
                 title: overview.title.clone(),
                 vault: vault.name.clone(),
-                reference: format!("op://{}/{item_id}/password", vault.id),
+                reference: format!("vp://{}/{item_id}/password", vault.id),
                 matches: None,
                 changed: None,
                 verified: None,

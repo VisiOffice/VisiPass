@@ -200,7 +200,7 @@ enum Commands {
     },
     /// Run a command with secret references injected into its environment
     Run {
-        /// NAME=op://reference; repeat for each secret
+        /// NAME=vp://reference; repeat for each secret
         #[arg(long = "env", required = true)]
         env: Vec<String>,
         /// Show injected values in the command's output instead of masking them
@@ -214,7 +214,7 @@ enum Commands {
     /// Create, resolve, and use env files of secret references
     #[command(subcommand)]
     Env(EnvCommands),
-    /// Fill {{ op://... }} references in a template file
+    /// Fill {{ vp://... }} references in a template file
     Inject {
         /// Template file
         #[arg(short, long)]
@@ -313,17 +313,17 @@ enum Commands {
         full: bool,
     },
     /// Secrets for a Kamal deploy, as `kamal secrets fetch` prints them. In .kamal/secrets:
-    ///   SECRETS=$(vp kamal-fetch --from "op://Vault/Item" RAILS_MASTER_KEY POSTGRES_PASSWORD)
+    ///   SECRETS=$(vp kamal-fetch --from "vp://Vault/Item" RAILS_MASTER_KEY POSTGRES_PASSWORD)
     ///   RAILS_MASTER_KEY=$(kamal secrets extract RAILS_MASTER_KEY $SECRETS)
     /// One approval per deploy; a missing or empty secret stops the deploy
     KamalFetch {
-        /// The item whose fields the bare names are, e.g. "op://Vault/Item"
+        /// The item whose fields the bare names are, e.g. "vp://Vault/Item"
         #[arg(long)]
         from: Option<String>,
         /// A NAME that may be blank in the vault; repeat for each
         #[arg(long = "allow-empty", value_name = "NAME", num_args = 1)]
         allow_empty: Vec<String>,
-        /// NAME (a field of --from) or NAME=op://vault/item/field
+        /// NAME (a field of --from) or NAME=vp://vault/item/field
         #[arg(required = true)]
         secrets: Vec<String>,
         #[command(flatten)]
@@ -381,7 +381,7 @@ enum EnvCommands {
     /// Replace an env file with secret references
     Write {
         file: PathBuf,
-        /// NAME=op://reference, one per variable
+        /// NAME=vp://reference, one per variable
         #[arg(required = true)]
         assignments: Vec<String>,
     },

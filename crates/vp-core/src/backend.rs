@@ -16,6 +16,12 @@ use std::future::Future;
 pub trait Backend: Send + Sync + 'static {
     fn name(&self) -> &'static str;
 
+    /// The scheme of the references this backend hands out: `vp` for VisiPass's
+    /// own vault, `op` for 1Password. Both spellings resolve on either.
+    fn scheme(&self) -> &'static str {
+        "op"
+    }
+
     fn list(&self, scope: &Scope) -> impl Future<Output = Result<Vec<Listed>, Failure>> + Send;
 
     /// Metadata for many items in one call. Never returns values.
