@@ -2,6 +2,7 @@
 globalThis.requests = [];
 chrome.runtime.sendNativeMessage = (_host, message, reply) => {
   requests.push(message.type);
+  (globalThis.messages ||= []).push(message);
   if (message.type === "save") globalThis.lastSavedUsername = message.username;
   const recipe = message.recipe;
   if (recipe) (globalThis.recipes ||= []).push(recipe);
@@ -9,7 +10,8 @@ chrome.runtime.sendNativeMessage = (_host, message, reply) => {
   const responses = {
     generate: { password: recipe ? `${recipe.kind}-${recipe.length ?? recipe.words}-9!` : "fixture-generated" },
     vaults: { vaults: [{ id: "fixture", name: "Fixture" }] },
-    save: { id: "test", vault: "fixture", vaultName: "Fixture", title: "Fixture" },
+    save: { id: message.item || "new", vault: "fixture", vaultName: "Fixture", title: "Fixture" },
+    archive: { archived: message.item },
     match: { logins: [login] },
     search: { logins: [login] },
     item: {

@@ -262,6 +262,48 @@ test("unpacked VisiPass extension", async (t) => {
     await saved("right-name");
   });
 
+  await t.test("on a change-password form the generated password updates the saved login, or is discarded", async () => {
+    const changeForm = '<form onsubmit="event.preventDefault()"><input autocomplete="current-password" type="password" value="old">' +
+      '<input id="new" autocomplete="new-password" type="password"><input id="again" autocomplete="new-password" type="password">' +
+      '<button>Change</button></form>';
+    const sent = (type) => worker.evaluate((type) => globalThis.messages.filter((m) => m.type === type), type);
+    const until = async (check, what) => {
+      const deadline = Date.now() + 5000;
+      while (!(await check())) {
+        assert.ok(Date.now() < deadline, what);
+        await delay(50);
+      }
+    };
+    await worker.evaluate(() => { globalThis.messages = []; });
+    await fixture(changeForm);
+    await page.locator("#new").focus();
+    await click(menu, ".item");
+    await page.waitForFunction(() => document.querySelector("#again").value === "fixture-generated");
+    assert.equal(await page.locator("[autocomplete=current-password]").inputValue(), "old", "the current password stays");
+    // The card offers the saved login; Update puts the password there and archives the new one.
+    await click(card, ".buttons button.primary");
+    await until(async () => (await sent("archive")).length === 1, "expected the new login to be archived");
+    const update = (await sent("save")).find((m) => m.item === "test");
+    assert.equal(update.password, "fixture-generated");
+    assert.equal(update.username, "", "the saved login keeps its username");
+    assert.deepEqual((await sent("archive")).map((m) => m.item), ["new"]);
+    // Submitting the form afterwards saves nothing more.
+    const saves = (await sent("save")).length;
+    await page.locator("button").click();
+    await delay(300);
+    assert.equal((await sent("save")).length, saves);
+
+    await worker.evaluate(() => { globalThis.messages = []; });
+    await fixture(changeForm);
+    await page.locator("#new").focus();
+    await click(menu, ".item");
+    await page.waitForFunction(() => document.querySelector("#again").value === "fixture-generated");
+    await click(card, ".buttons button:last-child");
+    await until(async () => (await sent("archive")).length === 1, "expected Discard to archive the new login");
+    assert.deepEqual((await sent("archive")).map((m) => m.item), ["new"]);
+    assert.ok(!(await sent("save")).some((m) => m.item === "test"), "Discard leaves the saved login alone");
+  });
+
   await t.test("the popup copies a field from anywhere on its row, without showing it", async () => {
     const id = new URL(worker.url()).host;
     const popup = await context.newPage();

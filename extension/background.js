@@ -91,6 +91,8 @@ async function submitted(tabId, url, username, password) {
   // The password VisiPass generated on this site: finish that login with the
   // username the form took. It was saved when it was generated.
   if (offer?.draft && offer.origin === origin && offer.draft.password === password) {
+    // Already put in the saved login it changes.
+    if (offer.draft.updated) return clearOffer(tabId);
     // A username the person corrected on the card wins over what the form took.
     if (offer.draft.fixed || !username) username = offer.draft.username || username;
     const result = await ask({ type: "save", url, username, password, item: offer.draft.id, vault: offer.draft.vault });
@@ -211,7 +213,44 @@ async function handle(message, sender) {
         host: new URL(sender.url).host.replace(/^www\./, ""),
         draft: { id: result.id, vault: result.vault, password: message.password, username },
       });
-      return { vaultName: result.vaultName, username, passwordLength: message.password.length };
+      // The site's other saved logins, for a password change: titles and usernames only.
+      let existing = [];
+      try {
+        const found = await matchFor(sender.url);
+        existing = (found.logins || [])
+          .filter((login) => login.id !== result.id)
+          .map(({ id, vault, title, username }) => ({ id, vault, title, username }));
+      } catch {}
+      return { vaultName: result.vaultName, username, passwordLength: message.password.length, existing };
+    }
+    // The generated password changes a saved login instead: that login takes it
+    // (VisiPass asks, as for any change to a saved login), and the new one made
+    // when it was generated goes to the archive.
+    case "page-draft-update": {
+      if (!topFrame || !message.login) throw new Error("Not the page");
+      const offer = await getOffer(sender.tab.id);
+      const origin = new URL(sender.url).origin;
+      if (!offer?.draft || offer.origin !== origin || offer.draft.updated) throw new Error("There is nothing to change");
+      // Only a login VisiPass lists for this site.
+      const found = await matchFor(sender.url);
+      const login = (found.logins || []).find((l) => l.id === message.login.id && l.vault === message.login.vault);
+      if (!login || login.id === offer.draft.id) throw new Error("That login is not saved for this site");
+      const result = await ask({ type: "save", url: sender.url, username: "", password: offer.draft.password, item: login.id, vault: login.vault });
+      matches.delete(origin);
+      await setOffer(sender.tab.id, { ...offer, draft: { ...offer.draft, updated: true } });
+      await ask({ type: "archive", item: offer.draft.id, vault: offer.draft.vault });
+      return { title: result.title, vaultName: result.vaultName, username: login.username || "" };
+    }
+    // The generated password won't be used: its new login goes to the archive.
+    case "page-draft-discard": {
+      if (!topFrame) throw new Error("Not the page");
+      const offer = await getOffer(sender.tab.id);
+      const origin = new URL(sender.url).origin;
+      if (!offer?.draft || offer.origin !== origin || offer.draft.updated) throw new Error("There is nothing to discard");
+      await clearOffer(sender.tab.id);
+      matches.delete(origin);
+      await ask({ type: "archive", item: offer.draft.id, vault: offer.draft.vault });
+      return {};
     }
     // The username corrected on the card of a login saved from a generated
     // password: saved now, and kept when the form is submitted.
