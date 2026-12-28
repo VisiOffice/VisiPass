@@ -303,6 +303,7 @@ fn assess(request: &Request, requester: &Requester) -> Assessment {
             usage,
             purpose,
         } => {
+            let refs_in = refs;
             let refs: Vec<String> = refs.iter().map(|r| r.to_string()).collect();
             let count = plural(refs.len(), "secret");
             let (action, mut details, detail) = match usage {
@@ -333,7 +334,11 @@ fn assess(request: &Request, requester: &Requester) -> Assessment {
             Assessment {
                 need: Some(Need {
                     operation: usage.operation(),
-                    refs: refs.iter().cloned().collect(),
+                    // One spelling, so a grant made for op:// covers vp:// and back.
+                    refs: refs_in
+                        .iter()
+                        .map(vp_core::refs::SecretRef::to_op)
+                        .collect(),
                     vaults: BTreeSet::new(),
                 }),
                 prompt: Some(Prompt {
@@ -1105,6 +1110,7 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
             }
         }
         let saved = self.backend.save_item(&item).await?;
+        let scheme = self.backend.scheme();
         let mut refs = serde_json::Map::new();
         for name in &names {
             let field = saved
@@ -1118,10 +1124,10 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                 })?;
             let reference = match field.section.as_ref().and_then(|s| s.id.as_deref()) {
                 Some(section) if !section.is_empty() => format!(
-                    "op://{}/{}/{section}/{}",
+                    "{scheme}://{}/{}/{section}/{}",
                     saved.vault.id, saved.id, field.id
                 ),
-                _ => format!("op://{}/{}/{}", saved.vault.id, saved.id, field.id),
+                _ => format!("{scheme}://{}/{}/{}", saved.vault.id, saved.id, field.id),
             };
             refs.insert(name.clone(), Value::String(reference));
         }

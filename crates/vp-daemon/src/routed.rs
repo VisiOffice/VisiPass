@@ -76,6 +76,14 @@ impl<U: Unlock> Backend for Routed<U> {
         }
     }
 
+    fn scheme(&self) -> &'static str {
+        if self.native.exists() {
+            self.native.scheme()
+        } else {
+            self.op.scheme()
+        }
+    }
+
     async fn list(&self, scope: &Scope) -> Result<Vec<Listed>, Failure> {
         route!(self, list(scope))
     }

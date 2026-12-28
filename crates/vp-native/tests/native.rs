@@ -152,12 +152,14 @@ async fn imported_items_keep_their_ids_so_op_references_resolve() {
         "op://ces2xceuothnen6nav4z67rwjq/o2kmam7av67ewmcgxllw2t7dda/password",
         "op://Private/Example/password",
         "op://private/Example/username",
+        "vp://Private/Example/password",
     ]
     .map(|r| SecretRef::parse(r).unwrap());
     let values = backend.resolve(&refs).await.unwrap();
     assert_eq!(values[0].expose(), SENTINEL);
     assert_eq!(values[1].expose(), SENTINEL);
     assert_eq!(values[2].expose(), "robert");
+    assert_eq!(values[3].expose(), SENTINEL);
     assert!(
         backend
             .resolve(&[SecretRef::parse("op://Private/Nope/password").unwrap()])
@@ -179,7 +181,7 @@ async fn listing_and_details_never_carry_values() {
     let details = backend.details(&listed, &Scope::default()).await.unwrap();
     let json = serde_json::to_string(&details).unwrap();
     assert!(!json.contains(SENTINEL));
-    assert!(json.contains("op://ces2xceuothnen6nav4z67rwjq/o2kmam7av67ewmcgxllw2t7dda/password"));
+    assert!(json.contains("vp://ces2xceuothnen6nav4z67rwjq/o2kmam7av67ewmcgxllw2t7dda/password"));
 }
 
 #[tokio::test]

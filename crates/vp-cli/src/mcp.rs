@@ -18,7 +18,7 @@ use vp_core::model::{Destination, Scope};
 
 const PROTOCOL: &str = "2025-06-18";
 
-const INSTRUCTIONS: &str = "VisiPass lets you work with secrets without seeing them. Tools return op:// references, never values. \
+const INSTRUCTIONS: &str = "VisiPass lets you work with secrets without seeing them. Tools return vp:// references (op:// ones work the same), never values. \
 To use a secret, run commands through the shell with `vp run --env NAME=<ref> -- <command>` or `vp env run <file> -- <command>`; \
 the human approves in a VisiPass window. If a secret does not exist yet, call request_secret: the human pastes it and you get a reference. \
 If a request is denied or cancelled, do not retry; ask the human.";
@@ -30,7 +30,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "find",
-            "description": "Find secret references (op:// refs) by title, tag or website. Many queries in one call. Never returns values.",
+            "description": "Find secret references (vp:// refs) by title, tag or website. Many queries in one call. Never returns values.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -81,12 +81,12 @@ fn tools() -> Value {
         },
         {
             "name": "env_write",
-            "description": "Write an env template of references (NAME=op://...). Replaces the file. Contains no values.",
+            "description": "Write an env template of references (NAME=vp://...). Replaces the file. Contains no values.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file": { "type": "string" },
-                    "assignments": { "type": "array", "items": { "type": "string" }, "description": "NAME=op://vault/item/field" }
+                    "assignments": { "type": "array", "items": { "type": "string" }, "description": "NAME=vp://vault/item/field" }
                 },
                 "required": ["file", "assignments"]
             }
@@ -203,7 +203,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, Failure> {
                 .map(env::parse_assignment)
                 .collect::<Result<_, _>>()?;
             if assignments.is_empty() {
-                return Err(Failure::new("Give at least one NAME=op://reference"));
+                return Err(Failure::new("Give at least one NAME=vp://reference"));
             }
             std::fs::write(&file, env::render_env(&assignments)).map_err(|e| {
                 Failure::new(format!("Could not write {}: {}", file.display(), e.kind()))

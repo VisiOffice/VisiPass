@@ -996,7 +996,7 @@ impl VisiPassApp {
         };
         // Field IDs are matched before labels, so the ID is never ambiguous.
         let field = field.id.clone();
-        let reference = format!("op://{vault}/{title}/{field}");
+        let reference = format!("vp://{vault}/{title}/{field}");
         self.copy(&format!("reference {reference}"), &reference, false, cx);
     }
 

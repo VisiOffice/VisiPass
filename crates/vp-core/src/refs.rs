@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 /// A secret reference: `op://vault/item/[section/]field[?attribute=...]` or the
 /// same path under `vp://`. Vault and item may be names or IDs.
 ///
-/// In M0 every reference resolves through 1Password, so `vp://` is a spelling of
-/// `op://`. The native store (M0.5) keeps answering to both.
+/// The two schemes are spellings of one reference: VisiPass's own vault hands
+/// out `vp://`, the 1Password backend `op://`, and each resolves both. Grants
+/// compare references in the `op://` spelling (`to_op`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct SecretRef(String);
@@ -20,7 +21,7 @@ impl SecretRef {
         let segments: Vec<&str> = path.split('/').collect();
         if !(3..=4).contains(&segments.len()) || segments.iter().any(|s| s.trim().is_empty()) {
             return Err(Failure::new(
-                "Secret reference must look like op://vault/item/field or op://vault/item/section/field",
+                "Secret reference must look like vp://vault/item/field or vp://vault/item/section/field",
             ));
         }
         if input.chars().any(char::is_control) {
@@ -76,6 +77,13 @@ mod tests {
         assert!(SecretRef::parse("op://Personal/OpenAI API Key/credential").is_ok());
         assert!(SecretRef::parse("op://Work/Server/admin/password").is_ok());
         assert!(SecretRef::parse("op://Work/GitHub/one-time password?attribute=otp").is_ok());
+    }
+
+    #[test]
+    fn op_and_vp_spell_the_same_reference() {
+        let op = SecretRef::parse("op://Dev/Stripe/credential").unwrap();
+        let vp = SecretRef::parse("vp://Dev/Stripe/credential").unwrap();
+        assert_eq!(op.to_op(), vp.to_op());
     }
 
     #[test]

@@ -33,12 +33,12 @@ pub fn valid_name(name: &str) -> bool {
 /// Parses `NAME=op://vault/item/field`.
 pub fn parse_assignment(input: &str) -> Result<Assignment, Failure> {
     let Some((name, reference)) = input.split_once('=').filter(|(name, _)| !name.is_empty()) else {
-        return Err(Failure::new("Expected NAME=op://reference"));
+        return Err(Failure::new("Expected NAME=vp://reference"));
     };
     // Neither the input nor an invalid name is echoed: a mistyped flag may hold a pasted secret.
     if !valid_name(name) {
         return Err(Failure::new(
-            "Invalid environment variable name in NAME=op://reference",
+            "Invalid environment variable name in NAME=vp://reference",
         ));
     }
     if !SecretRef::is_reference(reference) {
