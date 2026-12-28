@@ -1707,7 +1707,7 @@ impl VisiPassApp {
                     entry(
                         "reference",
                         Some(Icon::Code),
-                        "Copy reference (op://)".into(),
+                        "Copy reference (vp://)".into(),
                         loaded,
                         false,
                     )
