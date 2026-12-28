@@ -244,20 +244,20 @@ overviews; grants are kept but unusable) on:
 
 - idle timeout: 10 minutes without keyboard or mouse input, from the Wayland compositor's
   ext-idle-notify (input-only notification at version 2, so a playing video does not hold the
-  vault open), as 1Password does; while the computer is in use the vault stays unlocked however
-  long it goes between requests. Without that protocol (macOS, X11, older compositors) it falls
-  back to 10 minutes without a request;
-- **suspend and hibernate**: the daemon holds a logind *delay* inhibitor for sleep and erases
-  everything (including AK; quick unlock does not survive hibernation) before releasing it, so
-  keys are gone before the hibernation image is written;
-- **screen lock**: logind's `Lock` signal and `LockedHint` property. Some desktops lock without
-  telling logind. Omarchy's `omarchy-system-lock`, for one, calls its own locker and then locks
-  1Password directly with `1password --lock`, and it has no lock hook; its shell keeps the lock
-  service out of reach of user plugins. So on Hyprland, while the vault is unlocked, the daemon
-  also asks Hyprland's IPC socket (`j/locked`) every 2 seconds, which reports any
-  `ext-session-lock` locker. Every Hyprland instance under `$XDG_RUNTIME_DIR/hypr` is asked,
-  since the daemon can outlive a Hyprland restart. All sources can only lock, so a spoofed or
-  mistaken signal costs a master password, never a key;
+  vault open) on Linux, or CoreGraphics `CGEventSourceSecondsSinceLastEventType` (combined-session
+  input) on macOS, as 1Password does; while the computer is in use the vault stays unlocked however
+  long it goes between requests. Without a GUI session or idle protocol (X11, older compositors,
+  headless SSH hosts) it falls back to 10 minutes without a request;
+- **suspend and hibernate**: on Linux the daemon holds a logind *delay* inhibitor for sleep and
+  erases everything (including AK; quick unlock does not survive sleep) before releasing it, so
+  keys are gone before the hibernation image is written. On macOS it registers for sleep through
+  IOKit (`IORegisterForSystemPower`, `kIOMessageSystemWillSleep`) and erases everything before
+  calling `IOAllowPowerChange`;
+- **screen lock**: on Linux, logind's `Lock` signal and `LockedHint` property, plus Hyprland's IPC
+  socket (`j/locked`) polled every 2 seconds (since Omarchy's `omarchy-system-lock` calls its own
+  locker without telling logind). On macOS, CoreGraphics `CGSessionCopyCurrentDictionary`
+  (`CGSSessionScreenIsLocked`) polled every 2 seconds while unlocked. All sources can only lock, so
+  a spoofed or mistaken signal costs a master password, never a key;
 - `vp lock`, and quitting the app if the user chose that.
 
 As built (2026-11-10): the idle time and locking with the screen are a setting, `vp auto-lock

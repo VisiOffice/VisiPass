@@ -525,6 +525,13 @@ async fn the_computer_idle_for_the_auto_lock_time_locks_the_vault() {
     backend.computer_idle(None);
     backend.computer_idle(Some(Instant::now() - Duration::from_secs(11 * 60)));
     assert!(!backend.is_unlocked());
+    // Unlocking remotely while the computer is still idle starts a fresh window.
+    backend
+        .confirm_password(Secret::new(PASSWORD.into()))
+        .await
+        .unwrap();
+    assert!(backend.is_unlocked());
+    assert_eq!(backend.list(&Scope::default()).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
