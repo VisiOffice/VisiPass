@@ -318,6 +318,72 @@ async fn archiving_hides_and_importing_twice_skips() {
     assert_eq!(value[0].expose(), SENTINEL, "an import never overwrites");
     backend.archive("Example", "Private").await.unwrap();
     assert!(backend.list(&Scope::default()).await.unwrap().is_empty());
+    let archived = backend.archived(&Scope::default()).await.unwrap();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].title, "Example");
+    assert_eq!(archived[0].id, "o2kmam7av67ewmcgxllw2t7dda");
+    // Archived items can still be inspected, and saving one does not silently unarchive it.
+    let mut detail = backend
+        .item("o2kmam7av67ewmcgxllw2t7dda", "Private")
+        .await
+        .unwrap();
+    detail.title = "Example (old)".into();
+    backend.save_item(&detail).await.unwrap();
+    assert!(backend.list(&Scope::default()).await.unwrap().is_empty());
+    assert_eq!(backend.archived(&Scope::default()).await.unwrap().len(), 1);
+    // Persists across a fresh process, then restores cleanly.
+    drop(backend);
+    let backend =
+        NativeBackend::with_params(paths(&dir), Scripted::new(vec![Some(PASSWORD)]), CHEAP);
+    let archived = backend.archived(&Scope::default()).await.unwrap();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].title, "Example (old)");
+    backend
+        .restore("o2kmam7av67ewmcgxllw2t7dda", "Private")
+        .await
+        .unwrap();
+    assert!(
+        backend
+            .archived(&Scope::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let restored = backend.list(&Scope::default()).await.unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].summary.title, "Example (old)");
+    let value = backend
+        .resolve(&[SecretRef::parse("vp://Private/o2kmam7av67ewmcgxllw2t7dda/password").unwrap()])
+        .await
+        .unwrap();
+    assert_eq!(value[0].expose(), SENTINEL);
+    // Scoped archived lookup returns only the chosen vault.
+    let other = backend.create_vault("Other").await.unwrap();
+    backend
+        .archive("o2kmam7av67ewmcgxllw2t7dda", "Private")
+        .await
+        .unwrap();
+    assert!(
+        backend
+            .archived(&Scope {
+                account: None,
+                vault: Some(other.id),
+            })
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        backend
+            .archived(&Scope {
+                account: None,
+                vault: Some("Private".into()),
+            })
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]

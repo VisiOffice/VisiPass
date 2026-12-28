@@ -1869,6 +1869,27 @@ fn load_settings(path: &std::path::Path) -> Settings {
         .unwrap_or_default()
 }
 
+fn summary_of(e: &Entry, vault: &VaultRef) -> ItemSummary {
+    ItemSummary {
+        id: e.item_id.clone(),
+        title: e.overview.title.clone(),
+        category: e.overview.category.clone(),
+        vault: vault.clone(),
+        tags: e.overview.tags.clone(),
+        urls: e
+            .overview
+            .urls
+            .iter()
+            .map(|u| Url {
+                href: u.href.clone(),
+            })
+            .collect(),
+        favorite: e.overview.favorite,
+        updated_at: e.overview.updated_at.clone(),
+        additional_information: e.overview.username.clone(),
+    }
+}
+
 impl<U: Unlock> Backend for NativeBackend<U> {
     fn name(&self) -> &'static str {
         "visipass"
@@ -1893,24 +1914,7 @@ impl<U: Unlock> Backend for NativeBackend<U> {
                 .filter_map(|e| {
                     let vault = opened.vaults.iter().find(|v| v.id == e.vault_id)?;
                     only.as_ref().is_none_or(|id| id == &vault.id).then(|| Listed {
-                        summary: ItemSummary {
-                            id: e.item_id.clone(),
-                            title: e.overview.title.clone(),
-                            category: e.overview.category.clone(),
-                            vault: vault.clone(),
-                            tags: e.overview.tags.clone(),
-                            urls: e
-                                .overview
-                                .urls
-                                .iter()
-                                .map(|u| Url {
-                                    href: u.href.clone(),
-                                })
-                                .collect(),
-                            favorite: e.overview.favorite,
-                            updated_at: e.overview.updated_at.clone(),
-                            additional_information: e.overview.username.clone(),
-                        },
+                        summary: summary_of(e, vault),
                         raw: serde_json::json!({ "id": e.item_id, "vault": { "id": vault.id } }),
                     })
                 })
@@ -2174,14 +2178,15 @@ impl<U: Unlock> Backend for NativeBackend<U> {
                 })?
                 .clone();
             let now = vp_core::time::now_rfc3339();
-            let (id, created_at, passkeys) = if item.id.is_empty() {
-                (new_id(), Some(now.clone()), Vec::new())
+            let (id, created_at, passkeys, archived) = if item.id.is_empty() {
+                (new_id(), Some(now.clone()), Vec::new(), false)
             } else {
                 let entry = opened.entry(&vault.id, &item.id)?;
                 (
                     entry.item_id.clone(),
                     entry.overview.created_at.clone(),
                     entry.overview.passkeys.clone(),
+                    entry.overview.archived,
                 )
             };
             // Passkeys change only through the browser; keep the stored ones.
@@ -2194,6 +2199,7 @@ impl<U: Unlock> Backend for NativeBackend<U> {
             overview.created_at = created_at;
             overview.updated_at = Some(now);
             overview.passkeys = passkeys;
+            overview.archived = archived;
             save(
                 store,
                 opened,
@@ -2217,6 +2223,33 @@ impl<U: Unlock> Backend for NativeBackend<U> {
 
     async fn archive(&self, id: &str, vault: &str) -> Result<(), Failure> {
         self.update_overview(id, vault, |o| o.archived = true).await
+    }
+
+    async fn archived(&self, scope: &Scope) -> Result<Vec<ItemSummary>, Failure> {
+        let scope = scope.clone();
+        self.with(move |_, opened| {
+            let only = match scope.vault.as_deref() {
+                Some(v) => Some(opened.vault(v)?.id.clone()),
+                None => None,
+            };
+            Ok(opened
+                .entries
+                .iter()
+                .filter(|e| e.overview.archived)
+                .filter_map(|e| {
+                    let vault = opened.vaults.iter().find(|v| v.id == e.vault_id)?;
+                    only.as_ref()
+                        .is_none_or(|id| id == &vault.id)
+                        .then(|| summary_of(e, vault))
+                })
+                .collect())
+        })
+        .await
+    }
+
+    async fn restore(&self, id: &str, vault: &str) -> Result<(), Failure> {
+        self.update_overview(id, vault, |o| o.archived = false)
+            .await
     }
 
     async fn password(

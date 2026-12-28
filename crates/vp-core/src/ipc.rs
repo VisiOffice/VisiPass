@@ -404,6 +404,14 @@ pub enum Request {
         id: String,
         vault: String,
     },
+    Archived {
+        #[serde(default)]
+        scope: Scope,
+    },
+    Restore {
+        id: String,
+        vault: String,
+    },
     SetFavorite {
         id: String,
         vault: String,
@@ -696,6 +704,8 @@ impl Request {
                 | Request::Item { .. }
                 | Request::SaveItem { .. }
                 | Request::Archive { .. }
+                | Request::Archived { .. }
+                | Request::Restore { .. }
                 | Request::SetFavorite { .. }
                 | Request::RenameVault { .. }
                 | Request::ReleaseVaultNames { .. }
@@ -722,6 +732,8 @@ impl Request {
             Request::Item { .. } => "item",
             Request::SaveItem { .. } => "save-item",
             Request::Archive { .. } => "archive",
+            Request::Archived { .. } => "archived",
+            Request::Restore { .. } => "restore",
             Request::SetFavorite { .. } => "favorite",
             Request::RenameVault { .. } => "rename-vault",
             Request::ReleaseVaultNames { .. } => "release-vault-names",

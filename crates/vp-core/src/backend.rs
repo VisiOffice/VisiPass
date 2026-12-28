@@ -1,7 +1,7 @@
 use crate::Failure;
 use crate::model::{
-    Destination, Item, ItemDetail, Listed, PasswordOutcome, PasswordRequest, Receipt, Scope,
-    VaultRef,
+    Destination, Item, ItemDetail, ItemSummary, Listed, PasswordOutcome, PasswordRequest, Receipt,
+    Scope, VaultRef,
 };
 use crate::refs::SecretRef;
 use crate::secret::Secret;
@@ -85,6 +85,15 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Moves an item to the archive. Never deletes.
     fn archive(&self, id: &str, vault: &str) -> impl Future<Output = Result<(), Failure>> + Send;
+
+    /// Items in the archive. Human surfaces only.
+    fn archived(
+        &self,
+        scope: &Scope,
+    ) -> impl Future<Output = Result<Vec<ItemSummary>, Failure>> + Send;
+
+    /// Moves an archived item back out of the archive.
+    fn restore(&self, id: &str, vault: &str) -> impl Future<Output = Result<(), Failure>> + Send;
 
     /// Compares, or with `apply` updates and verifies, a login's password.
     fn password(
