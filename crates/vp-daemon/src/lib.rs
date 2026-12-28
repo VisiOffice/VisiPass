@@ -427,7 +427,9 @@ fn assess(request: &Request, requester: &Requester) -> Assessment {
         }
         Request::Item { id, .. }
         | Request::Archive { id, .. }
+        | Request::Restore { id, .. }
         | Request::SetFavorite { id, .. } => none(Some(id.clone())),
+        Request::Archived { .. } => none(None),
         Request::RenameVault { vault, name } => {
             none(Some(format!("rename vault {vault} to {name}")))
         }
@@ -2058,6 +2060,13 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                 self.backend.archive(&id, &vault).await?;
                 Ok(json!({ "archived": id }))
             }
+            Request::Archived { scope } => Ok(json!({
+                "items": self.backend.archived(&scope).await?
+            })),
+            Request::Restore { id, vault } => {
+                self.backend.restore(&id, &vault).await?;
+                Ok(json!({ "restored": id }))
+            }
             Request::SetFavorite {
                 id,
                 vault,
@@ -2793,7 +2802,10 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                 | Request::BrowserGenerate { .. }
                 | Request::BrowserVaults
         ) || (channel == Channel::App
-            && matches!(request, Request::Vaults { .. } | Request::Items { .. }));
+            && matches!(
+                request,
+                Request::Vaults { .. } | Request::Items { .. } | Request::Archived { .. }
+            ));
         let writes = matches!(
             request,
             Request::CreateApiCredential { .. }
@@ -2803,6 +2815,7 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                 | Request::ImportProton { .. }
                 | Request::SaveItem { .. }
                 | Request::Archive { .. }
+                | Request::Restore { .. }
                 | Request::SetFavorite { .. }
                 | Request::RenameVault { .. }
                 | Request::ReleaseVaultNames { .. }

@@ -489,6 +489,14 @@ impl Backend for OpBackend {
         self.archive_item(id, vault).await
     }
 
+    async fn archived(&self, _scope: &Scope) -> Result<Vec<vp_core::model::ItemSummary>, Failure> {
+        Err(Failure::new("View archived items in 1Password"))
+    }
+
+    async fn restore(&self, _id: &str, _vault: &str) -> Result<(), Failure> {
+        Err(Failure::new("Restore archived items in 1Password"))
+    }
+
     async fn password(
         &self,
         request: &PasswordRequest,

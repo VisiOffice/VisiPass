@@ -26,6 +26,7 @@ pub enum Icon {
     Warning,
     Copy,
     Bot,
+    Archive,
 }
 
 macro_rules! icons {
@@ -66,6 +67,7 @@ icons! {
     Warning => "triangle-alert",
     Copy => "copy",
     Bot => "bot",
+    Archive => "archive",
 }
 
 /// An icon `size` pixels square. Give it a colour with `.text_color`: GPUI's svg

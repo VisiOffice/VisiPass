@@ -36,6 +36,7 @@ pub enum Filter {
     All,
     Favorites,
     Vault(String),
+    Archive,
     Agents,
     Duplicates,
     Conflicts,
@@ -67,6 +68,7 @@ pub struct VisiPassApp {
     query: String,
     vaults: Vec<VaultRef>,
     items: Vec<ItemSummary>,
+    archived: Vec<ItemSummary>,
     visible: Vec<usize>,
     filter: Filter,
     category: Option<String>,
@@ -205,6 +207,7 @@ impl VisiPassApp {
             query: String::new(),
             vaults: Vec::new(),
             items: Vec::new(),
+            archived: Vec::new(),
             visible: Vec::new(),
             filter: Filter::All,
             category: None,
@@ -286,7 +289,43 @@ impl VisiPassApp {
                 this.apply_filter();
             },
         );
+        self.load_archived(cx);
         self.load_conflicts(cx);
+    }
+
+    /// Archived items live in VisiPass's own vault; on 1Password the daemon
+    /// refuses and this stays empty, so the sidebar omits Archive there.
+    fn load_archived(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    client.call(Request::Archived {
+                        scope: Scope::default(),
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let mut archived: Vec<ItemSummary> = result
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v["items"].clone()).ok())
+                    .unwrap_or_default();
+                archived.sort_by_key(|a| a.title.to_lowercase());
+                this.archived = archived;
+                if this.archived.is_empty() && this.filter == Filter::Archive {
+                    this.filter = Filter::All;
+                    this.selected = None;
+                    this.detail = None;
+                    this.context = None;
+                    this.apply_filter();
+                } else if this.filter == Filter::Archive {
+                    this.apply_filter();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Conflicts exist only with VisiPass's own vault and sync; anything else
@@ -364,13 +403,34 @@ impl VisiPassApp {
         });
     }
 
+    fn source_items(&self) -> &[ItemSummary] {
+        if self.filter == Filter::Archive {
+            &self.archived
+        } else {
+            &self.items
+        }
+    }
+
+    fn detail_archived(&self) -> bool {
+        self.filter == Filter::Archive
+            || self.detail.as_ref().is_some_and(|d| {
+                self.archived
+                    .iter()
+                    .any(|a| a.id == d.id && a.vault.id == d.vault.id)
+            })
+    }
+
     fn apply_filter(&mut self) {
         let mut scored: Vec<(u32, usize)> = self
-            .items
+            .source_items()
             .iter()
             .enumerate()
             .filter(|(_, item)| match &self.filter {
-                Filter::All | Filter::Agents | Filter::Duplicates | Filter::Conflicts => true,
+                Filter::All
+                | Filter::Archive
+                | Filter::Agents
+                | Filter::Duplicates
+                | Filter::Conflicts => true,
                 Filter::Favorites => item.favorite,
                 Filter::Vault(v) => &item.vault.id == v,
             })
@@ -413,7 +473,7 @@ impl VisiPassApp {
         if let Some(summary) = self
             .cursor
             .and_then(|c| self.visible.get(c))
-            .map(|&i| self.items[i].clone())
+            .map(|&i| self.source_items()[i].clone())
             && (self.selected.as_deref() != Some(summary.id.as_str()) || self.detail.is_none())
         {
             self.open(summary, cx);
@@ -514,6 +574,9 @@ impl VisiPassApp {
     }
 
     fn toggle_favorite(&mut self, cx: &mut Context<Self>) {
+        if self.detail_archived() {
+            return;
+        }
         let Some(item) = self.detail.clone() else {
             return;
         };
@@ -774,11 +837,21 @@ impl VisiPassApp {
     }
 
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        if (self.filter == Filter::Archive) != (filter == Filter::Archive) {
+            self.selected = None;
+            self.detail = None;
+            self.editor = None;
+            self.confirm_archive = false;
+            self.context = None;
+        }
         if filter == Filter::Agents {
             self.load_agents(cx);
         }
         if filter == Filter::Duplicates {
             self.load_duplicates(cx);
+        }
+        if filter == Filter::Archive {
+            self.load_archived(cx);
         }
         self.filter = filter;
         self.menu = None;
@@ -906,6 +979,9 @@ impl VisiPassApp {
     }
 
     fn archive(&mut self, cx: &mut Context<Self>) {
+        if self.detail_archived() {
+            return;
+        }
         let Some(item) = self.detail.clone() else {
             return;
         };
@@ -932,6 +1008,20 @@ impl VisiPassApp {
                 this.reload(cx);
             },
         );
+    }
+
+    fn restore(&mut self, id: String, vault: String, cx: &mut Context<Self>) {
+        self.request(Request::Restore { id, vault }, cx, |this, _, cx| {
+            this.detail = None;
+            this.selected = None;
+            this.confirm_archive = false;
+            this.context = None;
+            this.toast = Some((
+                "Restored from the archive.".into(),
+                Instant::now() + Duration::from_secs(4),
+            ));
+            this.reload(cx);
+        });
     }
 
     /// The open item, if it is the one `id` names (the row right-clicked).
@@ -1400,6 +1490,16 @@ impl VisiPassApp {
                 Filter::Duplicates,
                 cx,
             ))
+            .when(!self.archived.is_empty(), |d| {
+                d.child(self.nav_row(
+                    "nav-archive".into(),
+                    Icon::Archive,
+                    "Archive".into(),
+                    Some(self.archived.len()),
+                    Filter::Archive,
+                    cx,
+                ))
+            })
             .child(self.nav_row(
                 "nav-agents".into(),
                 Icon::Bot,
@@ -1433,9 +1533,11 @@ impl VisiPassApp {
                         }),
                     )
                     .child(div().flex_1())
-                    .child(self.button("new-menu", "+ New ▾", cx, |this, _, cx| {
-                        this.toggle_menu(Menu::New, cx)
-                    })),
+                    .when(self.filter != Filter::Archive, |d| {
+                        d.child(self.button("new-menu", "+ New ▾", cx, |this, _, cx| {
+                            this.toggle_menu(Menu::New, cx)
+                        }))
+                    }),
             )
             .child(
                 div()
@@ -1459,7 +1561,9 @@ impl VisiPassApp {
                     cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                         range
                             .filter_map(|row| {
-                                this.visible.get(row).map(|&i| (row, this.items[i].clone()))
+                                this.visible
+                                    .get(row)
+                                    .map(|&i| (row, this.source_items()[i].clone()))
                             })
                             .map(|(row, item)| this.render_row(row, item, cx))
                             .collect::<Vec<_>>()
@@ -1518,98 +1622,129 @@ impl VisiPassApp {
             id.clone(),
             id.clone(),
         );
-        let list = div()
-            .flex()
-            .flex_col()
-            .py(px(4.))
-            .child(
-                entry("edit", Some(Icon::Note), "Edit".into(), loaded, false).on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        if let Some(item) = this.detail_of(&edit_id).cloned() {
+        let list = if self.filter == Filter::Archive {
+            let restore_id = id.clone();
+            let restore_vault = menu.item.vault.id.clone();
+            div()
+                .flex()
+                .flex_col()
+                .py(px(4.))
+                .child(
+                    entry(
+                        "restore",
+                        Some(Icon::Archive),
+                        "Restore".into(),
+                        true,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context = None;
+                        this.restore(restore_id.clone(), restore_vault.clone(), cx);
+                    })),
+                )
+                .child(separator())
+                .child(
+                    entry("uuid", None, "Copy item ID".into(), true, false).on_click(cx.listener(
+                        move |this, _, _, cx| {
                             this.context = None;
-                            this.start_editing(item, window, cx);
+                            this.copy("item ID", &uuid_id, false, cx);
+                        },
+                    )),
+                )
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .py(px(4.))
+                .child(
+                    entry("edit", Some(Icon::Note), "Edit".into(), loaded, false).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            if let Some(item) = this.detail_of(&edit_id).cloned() {
+                                this.context = None;
+                                this.start_editing(item, window, cx);
+                            }
+                        }),
+                    ),
+                )
+                .child(
+                    entry(
+                        "favorite",
+                        Some(if favorite {
+                            Icon::StarFilled
+                        } else {
+                            Icon::Star
+                        }),
+                        if favorite {
+                            "Remove from Favorites".into()
+                        } else {
+                            "Add to Favorites".into()
+                        },
+                        loaded,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.detail_of(&fav_id).is_some() {
+                            this.context = None;
+                            this.toggle_favorite(cx);
                         }
-                    }),
-                ),
-            )
-            .child(
-                entry(
-                    "favorite",
-                    Some(if favorite {
-                        Icon::StarFilled
-                    } else {
-                        Icon::Star
-                    }),
-                    if favorite {
-                        "Remove from Favorites".into()
-                    } else {
-                        "Add to Favorites".into()
-                    },
-                    loaded,
-                    false,
+                    })),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.detail_of(&fav_id).is_some() {
+                .child(
+                    entry(
+                        "duplicate",
+                        Some(Icon::Copy),
+                        "Duplicate".into(),
+                        loaded,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.context = None;
-                        this.toggle_favorite(cx);
-                    }
-                })),
-            )
-            .child(
-                entry(
-                    "duplicate",
-                    Some(Icon::Copy),
-                    "Duplicate".into(),
-                    loaded,
-                    false,
+                        this.duplicate(&dup_id, window, cx);
+                    })),
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.context = None;
-                    this.duplicate(&dup_id, window, cx);
-                })),
-            )
-            .child(separator())
-            .child(
-                entry(
-                    "reference",
-                    Some(Icon::Code),
-                    "Copy reference (op://)".into(),
-                    loaded,
-                    false,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.context = None;
-                    this.copy_reference(&ref_id, cx);
-                })),
-            )
-            .child(
-                entry("uuid", None, "Copy item ID".into(), true, false).on_click(cx.listener(
-                    move |this, _, _, cx| {
+                .child(separator())
+                .child(
+                    entry(
+                        "reference",
+                        Some(Icon::Code),
+                        "Copy reference (op://)".into(),
+                        loaded,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.context = None;
-                        this.copy("item ID", &uuid_id, false, cx);
-                    },
-                )),
-            )
-            .child(separator())
-            .child(
-                entry(
-                    "archive",
-                    Some(Icon::Vault),
-                    if self.confirm_archive && loaded {
-                        "Press again to archive".into()
-                    } else {
-                        "Archive".into()
-                    },
-                    loaded,
-                    true,
+                        this.copy_reference(&ref_id, cx);
+                    })),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    // The first press asks; the menu stays open for the second.
-                    if this.detail_of(&arch_id).is_some() {
-                        this.archive(cx);
-                    }
-                })),
-            );
+                .child(
+                    entry("uuid", None, "Copy item ID".into(), true, false).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.context = None;
+                            this.copy("item ID", &uuid_id, false, cx);
+                        },
+                    )),
+                )
+                .child(separator())
+                .child(
+                    entry(
+                        "archive",
+                        Some(Icon::Archive),
+                        if self.confirm_archive && loaded {
+                            "Press again to archive".into()
+                        } else {
+                            "Archive".into()
+                        },
+                        loaded,
+                        true,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        // The first press asks; the menu stays open for the second.
+                        if this.detail_of(&arch_id).is_some() {
+                            this.archive(cx);
+                        }
+                    })),
+                )
+        };
         deferred(
             anchored()
                 .position(menu.at)
@@ -1678,11 +1813,19 @@ impl VisiPassApp {
             Menu::Category => {
                 // Counts within the current sidebar view, ignoring the category itself.
                 let mut counts: Vec<(String, usize)> = Vec::new();
-                for item in self.items.iter().filter(|item| match &self.filter {
-                    Filter::All | Filter::Agents | Filter::Duplicates | Filter::Conflicts => true,
-                    Filter::Favorites => item.favorite,
-                    Filter::Vault(v) => &item.vault.id == v,
-                }) {
+                for item in self
+                    .source_items()
+                    .iter()
+                    .filter(|item| match &self.filter {
+                        Filter::All
+                        | Filter::Archive
+                        | Filter::Agents
+                        | Filter::Duplicates
+                        | Filter::Conflicts => true,
+                        Filter::Favorites => item.favorite,
+                        Filter::Vault(v) => &item.vault.id == v,
+                    })
+                {
                     match counts.iter_mut().find(|(c, _)| c == &item.category) {
                         Some((_, n)) => *n += 1,
                         None => counts.push((item.category.clone(), 1)),
@@ -1975,6 +2118,8 @@ impl VisiPassApp {
         let Some(item) = self.detail.clone() else {
             let hint = if self.selected.is_some() {
                 "Opening…"
+            } else if self.filter == Filter::Archive {
+                "Select an archived item to inspect or restore it."
             } else {
                 "Select an item, or press Ctrl+N for a new login."
             };
@@ -2228,7 +2373,23 @@ impl VisiPassApp {
             fields = fields.child(tags);
         }
 
+        let archived = self.detail_archived();
         let edit_item = item.clone();
+        let restore_id = item.id.clone();
+        let restore_vault = item.vault.id.clone();
+        let subtitle = if archived {
+            format!(
+                "{} · {} · Archived",
+                category_name(&item.category).trim_end_matches('s'),
+                item.vault.name
+            )
+        } else {
+            format!(
+                "{} · {}",
+                category_name(&item.category).trim_end_matches('s'),
+                item.vault.name
+            )
+        };
         let header = div()
             .min_w(px(0.))
             .flex()
@@ -2253,40 +2414,43 @@ impl VisiPassApp {
                             .font_weight(FontWeight::BOLD)
                             .child(item.title.clone()),
                     )
-                    .child(div().text_color(t.muted).child(format!(
-                        "{} · {}",
-                        category_name(&item.category).trim_end_matches('s'),
-                        item.vault.name
-                    ))),
+                    .child(div().text_color(t.muted).child(subtitle)),
             )
-            .child(self.icon_button(
-                "favorite",
-                Some(if item.favorite {
-                    (Icon::StarFilled, t.accent)
-                } else {
-                    (Icon::Star, t.muted)
-                }),
-                "Favorite",
-                Some("toggle-favorite"),
-                cx,
-                |this, _, cx| this.toggle_favorite(cx),
-            ))
-            .child(
-                self.keyed_button("edit", "Edit", "edit-item", cx, move |this, w, cx| {
-                    this.start_editing(edit_item.clone(), w, cx)
-                }),
-            )
-            .child(self.keyed_button(
-                "archive",
-                if self.confirm_archive {
-                    "Again to archive"
-                } else {
-                    "Archive"
-                },
-                "archive-item",
-                cx,
-                |this, _, cx| this.archive(cx),
-            ));
+            .when(archived, |d| {
+                d.child(self.button("restore", "Restore", cx, move |this, _, cx| {
+                    this.restore(restore_id.clone(), restore_vault.clone(), cx)
+                }))
+            })
+            .when(!archived, |d| {
+                d.child(self.icon_button(
+                    "favorite",
+                    Some(if item.favorite {
+                        (Icon::StarFilled, t.accent)
+                    } else {
+                        (Icon::Star, t.muted)
+                    }),
+                    "Favorite",
+                    Some("toggle-favorite"),
+                    cx,
+                    |this, _, cx| this.toggle_favorite(cx),
+                ))
+                .child(
+                    self.keyed_button("edit", "Edit", "edit-item", cx, move |this, w, cx| {
+                        this.start_editing(edit_item.clone(), w, cx)
+                    }),
+                )
+                .child(self.keyed_button(
+                    "archive",
+                    if self.confirm_archive {
+                        "Again to archive"
+                    } else {
+                        "Archive"
+                    },
+                    "archive-item",
+                    cx,
+                    |this, _, cx| this.archive(cx),
+                ))
+            });
 
         div()
             .id("detail")
@@ -3020,7 +3184,9 @@ impl Render for VisiPassApp {
             .on_action(cx.listener(|this, _: &RevealPassword, _, cx| this.toggle_reveal(cx)))
             .on_action(cx.listener(|this, _: &OpenWebsite, _, cx| this.open_website(cx)))
             .on_action(cx.listener(|this, _: &EditItem, window, cx| {
-                if let Some(item) = this.detail.clone() {
+                if !this.detail_archived()
+                    && let Some(item) = this.detail.clone()
+                {
                     this.start_editing(item, window, cx);
                 }
             }))
