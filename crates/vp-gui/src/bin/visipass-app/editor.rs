@@ -23,8 +23,11 @@ struct FieldRow {
     /// Only custom fields have an editable label.
     label: Option<Entity<TextInput>>,
     value: Entity<TextInput>,
-    /// Multi-line text the single-line editor would flatten: shown, kept as is.
-    preserved: Option<Secret>,
+}
+
+struct WebsiteRow {
+    label: Option<String>,
+    input: Entity<TextInput>,
 }
 
 pub struct ItemEditor {
@@ -33,7 +36,7 @@ pub struct ItemEditor {
     vaults: Vec<VaultRef>,
     vault: usize,
     title: Entity<TextInput>,
-    website: Entity<TextInput>,
+    websites: Vec<WebsiteRow>,
     tags: Entity<TextInput>,
     rows: Vec<FieldRow>,
     recipe: Recipe,
@@ -51,9 +54,12 @@ impl ItemEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = |placeholder: &str, text: String, cx: &mut Context<Self>| {
+        let input = |placeholder: &str, text: String, multiline: bool, cx: &mut Context<Self>| {
             let entity = cx.new(|cx| {
                 let mut input = TextInput::new(theme.clone(), placeholder.to_string(), cx);
+                if multiline {
+                    input.set_multiline(true, cx);
+                }
                 input.set_text(text, cx);
                 input
             });
@@ -65,16 +71,22 @@ impl ItemEditor {
             .detach();
             entity
         };
-        let title = input("Title", item.title.clone(), cx);
-        let website = input(
-            "https://example.com",
-            item.urls
-                .first()
-                .map(|u| u.href.clone())
-                .unwrap_or_default(),
-            cx,
-        );
-        let tags = input("tags, separated by commas", item.tags.join(", "), cx);
+        let title = input("Title", item.title.clone(), false, cx);
+        let mut websites: Vec<WebsiteRow> = item
+            .urls
+            .iter()
+            .map(|u| WebsiteRow {
+                label: u.label.clone(),
+                input: input("https://example.com", u.href.clone(), false, cx),
+            })
+            .collect();
+        if websites.is_empty() && item.category != "SECURE_NOTE" {
+            websites.push(WebsiteRow {
+                label: None,
+                input: input("https://example.com", String::new(), false, cx),
+            });
+        }
+        let tags = input("tags, separated by commas", item.tags.join(", "), false, cx);
         let mut rows = Vec::new();
         for field in &item.fields {
             let text = field
@@ -82,16 +94,10 @@ impl ItemEditor {
                 .as_ref()
                 .map(|v| v.expose().to_string())
                 .unwrap_or_default();
-            let preserved = text.contains('\n').then(|| Secret::new(text.clone()));
-            let value = input(
-                &field.display_label(),
-                if preserved.is_some() {
-                    String::new()
-                } else {
-                    text
-                },
-                cx,
-            );
+            let multiline = field.purpose.as_deref() == Some("NOTES")
+                || field.id == "notesPlain"
+                || text.contains('\n');
+            let value = input(&field.display_label(), text, multiline, cx);
             if field.concealed() {
                 value.update(cx, |v, cx| v.set_masked(true, cx));
             }
@@ -102,12 +108,12 @@ impl ItemEditor {
                 field.id.as_str(),
                 "credential" | "username" | "password" | "notesPlain"
             );
-            let label = custom.then(|| input("label", field.label.clone().unwrap_or_default(), cx));
+            let label =
+                custom.then(|| input("label", field.label.clone().unwrap_or_default(), false, cx));
             rows.push(FieldRow {
                 field: field.clone(),
                 label,
                 value,
-                preserved,
             });
         }
         let vault = vaults
@@ -121,7 +127,7 @@ impl ItemEditor {
             vaults,
             vault,
             title,
-            website,
+            websites,
             tags,
             rows,
             recipe: Recipe::default(),
@@ -138,7 +144,7 @@ impl ItemEditor {
     fn password_row(&self) -> Option<usize> {
         self.rows
             .iter()
-            .position(|r| r.field.purpose.as_deref() == Some("PASSWORD") && r.preserved.is_none())
+            .position(|r| r.field.purpose.as_deref() == Some("PASSWORD"))
     }
 
     fn generate_into(&mut self, row: usize, cx: &mut Context<Self>) {
@@ -150,6 +156,37 @@ impl ItemEditor {
                 self.error = None;
             }
             Err(e) => self.error = Some(e.0),
+        }
+        cx.notify();
+    }
+
+    fn add_website(&mut self, cx: &mut Context<Self>) {
+        let theme = self.theme.clone();
+        let entity = cx.new(|cx| TextInput::new(theme, "https://example.com", cx));
+        cx.subscribe(&entity, |_, _, event: &InputEvent, cx| {
+            if *event == InputEvent::Cancel {
+                cx.emit(EditorEvent::Cancel);
+            }
+        })
+        .detach();
+        self.websites.push(WebsiteRow {
+            label: None,
+            input: entity,
+        });
+        cx.notify();
+    }
+
+    fn remove_website(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.websites.len() {
+            return;
+        }
+        if self.websites.len() == 1 {
+            self.websites[0]
+                .input
+                .update(cx, |v, cx| v.set_text("", cx));
+            self.websites[0].label = None;
+        } else {
+            self.websites.remove(index);
         }
         cx.notify();
     }
@@ -179,7 +216,6 @@ impl ItemEditor {
             },
             label: Some(label),
             value,
-            preserved: None,
         });
         cx.notify();
     }
@@ -198,19 +234,20 @@ impl ItemEditor {
         {
             item.vault = vault.clone();
         }
-        let website = self.website.read(cx).text().trim().to_string();
-        let rest: Vec<UrlEntry> = item.urls.iter().skip(1).cloned().collect();
-        item.urls = if website.is_empty() {
-            rest
-        } else {
-            std::iter::once(UrlEntry {
-                href: website,
-                label: None,
-                primary: true,
+        item.urls = self
+            .websites
+            .iter()
+            .filter_map(|row| {
+                let href = row.input.read(cx).text().trim().to_string();
+                (!href.is_empty()).then(|| (href, row.label.clone()))
             })
-            .chain(rest)
-            .collect()
-        };
+            .enumerate()
+            .map(|(i, (href, label))| UrlEntry {
+                href,
+                label,
+                primary: i == 0,
+            })
+            .collect();
         item.tags = self
             .tags
             .read(cx)
@@ -239,10 +276,7 @@ impl ItemEditor {
                         label
                     });
                 }
-                field.value = Some(match &row.preserved {
-                    Some(original) => original.clone(),
-                    None => Secret::new(row.value.read(cx).text().to_string()),
-                });
+                field.value = Some(Secret::new(row.value.read(cx).text().to_string()));
                 Some(field)
             })
             .collect();
@@ -441,62 +475,76 @@ impl Render for ItemEditor {
             );
         }
 
-        let mut fields = div().flex().flex_col().gap(px(12.));
-        for (index, row) in self.rows.iter().enumerate() {
-            let label = row.field.display_label();
-            let password = row.field.purpose.as_deref() == Some("PASSWORD");
-            let body = if let Some(preserved) = &row.preserved {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .p(px(8.))
-                            .rounded(px(t.radius))
-                            .bg(t.well)
-                            .text_color(t.foreground)
-                            .child(preserved.expose().to_string()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(t.size(0.833)))
-                            .text_color(t.muted)
-                            .child("Multi-line text is kept as is. Edit it in 1Password."),
-                    )
-            } else {
+        let mut websites = div().flex().flex_col().gap(px(6.));
+        let multiple_websites = self.websites.len() > 1;
+        for (index, row) in self.websites.iter().enumerate() {
+            websites = websites.child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .when_some(row.label.clone(), |d, label| {
-                        d.child(
-                            div()
-                                .w(px(160.))
-                                .min_w(px(80.))
-                                .flex()
-                                .flex_col()
-                                .child(label),
-                        )
-                    })
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(120.))
                             .flex()
                             .flex_col()
-                            .child(row.value.clone()),
+                            .child(row.input.clone()),
                     )
-                    .when(password, |d| {
+                    .when(multiple_websites, |d| {
                         d.child(self.chip(
-                            format!("gen-{index}"),
-                            "Generate",
+                            format!("rm-url-{index}"),
+                            "×",
                             false,
                             cx,
-                            move |this, cx| this.generate_into(index, cx),
+                            move |this, cx| this.remove_website(index, cx),
                         ))
-                    })
-            };
+                    }),
+            );
+        }
+        websites = websites.child(div().flex().child(self.chip(
+            "add-url",
+            "+ Website",
+            false,
+            cx,
+            |this, cx| this.add_website(cx),
+        )));
+
+        let mut fields = div().flex().flex_col().gap(px(12.));
+        for (index, row) in self.rows.iter().enumerate() {
+            let label = row.field.display_label();
+            let password = row.field.purpose.as_deref() == Some("PASSWORD");
+            let body = div()
+                .flex()
+                .items_start()
+                .gap(px(6.))
+                .when_some(row.label.clone(), |d, label| {
+                    d.child(
+                        div()
+                            .w(px(160.))
+                            .min_w(px(80.))
+                            .flex()
+                            .flex_col()
+                            .child(label),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(120.))
+                        .flex()
+                        .flex_col()
+                        .child(row.value.clone()),
+                )
+                .when(password, |d| {
+                    d.child(self.chip(
+                        format!("gen-{index}"),
+                        "Generate",
+                        false,
+                        cx,
+                        move |this, cx| this.generate_into(index, cx),
+                    ))
+                });
             fields = fields.child(self.labelled(&label, body));
         }
 
@@ -537,9 +585,17 @@ impl Render for ItemEditor {
             )
             .child(self.labelled("Title", self.title.clone()))
             .child(self.labelled("Vault", vaults))
-            .when(self.original.category != "SECURE_NOTE", |d| {
-                d.child(self.labelled("Website", self.website.clone()))
-            })
+            .when(
+                self.original.category != "SECURE_NOTE" || !self.websites.is_empty(),
+                |d| {
+                    let heading = if self.websites.len() > 1 {
+                        "Websites"
+                    } else {
+                        "Website"
+                    };
+                    d.child(self.labelled(heading, websites))
+                },
+            )
             .child(fields)
             .child(
                 div()
@@ -574,7 +630,7 @@ impl Render for ItemEditor {
                 div()
                     .text_size(px(t.size(0.833)))
                     .text_color(t.muted)
-                    .child("Ctrl+S saves, Ctrl+G generates, Esc cancels. Every save is read back from 1Password and compared before it counts."),
+                    .child("Ctrl+S saves, Ctrl+G generates, Esc cancels. Every save is read back and compared before it counts."),
             )
     }
 }
