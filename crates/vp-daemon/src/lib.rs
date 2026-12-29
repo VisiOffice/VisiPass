@@ -1634,13 +1634,13 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                         "There is no VisiPass vault yet. Run `vp init` to create one",
                     ));
                 }
-                if requester.agent.is_some() {
+                if requester.agent.is_some() || !requester.seated {
                     return Err(Failure::new(
-                        "Only the human can change the master password: ask them to run `vp change-password` in their own terminal",
+                        "Only the human can change the master password: run `vp change-password` yourself in your own terminal",
                     ));
                 }
                 let window = |mode| Prompt {
-                    who: "VisiPass".into(),
+                    who: who(requester),
                     action: "change your master password".into(),
                     details: vec![],
                     secrets: vec![],
