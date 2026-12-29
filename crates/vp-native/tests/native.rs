@@ -1372,7 +1372,6 @@ async fn changing_the_master_password_checks_the_current_one_and_keeps_items() {
     assert_eq!(value[0].expose(), SENTINEL);
 }
 
-
 #[tokio::test]
 async fn export_checks_the_password_and_honors_archived_and_passkey_options() {
     let dir = tempfile::tempdir().unwrap();

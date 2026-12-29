@@ -3081,6 +3081,17 @@ fn export_is_human_only_writes_0600_and_never_leaks_secrets() {
     );
     assert!(csv_text.contains(OPENAI));
 
+    // The export password window names the requester rather than "VisiPass".
+    {
+        let prompts = world.approver.3.lock().unwrap();
+        let export_prompt = prompts
+            .iter()
+            .find(|p| p.action.starts_with("export "))
+            .expect("export prompt recorded");
+        assert_ne!(export_prompt.who, "VisiPass");
+        assert!(!export_prompt.who.is_empty());
+    }
+
     // Access log records the export and never contains any secret.
     let log = std::fs::read_to_string(world.path("state/access.log")).unwrap_or_default();
     assert!(log.contains("\"request\":\"vault-export\""));
@@ -3096,5 +3107,15 @@ fn export_is_human_only_writes_0600_and_never_leaks_secrets() {
     assert!(text(&refused.stderr).contains("Only the human"));
     assert_eq!(agent.approver.asked(), asked);
     assert!(!agent_out.exists());
-}
 
+    // Detached processes (no terminal seat, e.g. setsid/nohup) are refused too.
+    let detached = World::native_detached(&[Decision::Once, Decision::Once, Decision::Deny]);
+    clean(&detached.vp(&["init"], None));
+    let asked = detached.approver.asked();
+    let detached_out = detached.path("detached.json");
+    let refused = detached.vp(&["export", detached_out.to_str().unwrap()], None);
+    assert!(!refused.status.success());
+    assert!(text(&refused.stderr).contains("Only the human"));
+    assert_eq!(detached.approver.asked(), asked);
+    assert!(!detached_out.exists());
+}

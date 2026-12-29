@@ -1755,9 +1755,9 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                 if !self.backend.native_status().is_some_and(|s| s.exists) {
                     return Err(Failure::new("Export your vaults in 1Password"));
                 }
-                if requester.agent.is_some() {
+                if requester.agent.is_some() || !requester.seated {
                     return Err(Failure::new(
-                        "Only the human can export the vault: ask them to run `vp export <file>` in their own terminal",
+                        "Only the human can export the vault: run `vp export <file>` yourself in your own terminal",
                     ));
                 }
                 if include_passkeys && format == vp_core::export::Format::Csv {
@@ -1783,7 +1783,7 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                 );
                 let _turn = self.approvals.lock().await;
                 let prompt = Prompt {
-                    who: "VisiPass".into(),
+                    who: who(requester),
                     action: purpose.clone(),
                     details: vec![("File".into(), path.clone())],
                     secrets: vec![],
