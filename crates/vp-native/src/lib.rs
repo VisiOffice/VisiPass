@@ -548,8 +548,12 @@ impl State {
         self.adopt_auto_lock();
         self.adopt_phone_unlock();
         self.kept = None;
-        self.last_use = Instant::now();
-        self.window_end = self.quick_unlock.map(|window| Instant::now() + window);
+        let now = Instant::now();
+        self.last_use = now;
+        if self.idle_since.is_some() {
+            self.idle_since = Some(now);
+        }
+        self.window_end = self.quick_unlock.map(|window| now + window);
     }
 }
 
@@ -1356,7 +1360,11 @@ impl<U: Unlock> NativeBackend<U> {
             state.opened = Some(opened);
             state.adopt_auto_lock();
             state.adopt_phone_unlock();
-            state.last_use = Instant::now();
+            let now = Instant::now();
+            state.last_use = now;
+            if state.idle_since.is_some() {
+                state.idle_since = Some(now);
+            }
             Ok(())
         })
         .await
@@ -1501,7 +1509,11 @@ impl<U: Unlock> NativeBackend<U> {
             state.opened = Some(opened);
             state.adopt_auto_lock();
             state.adopt_phone_unlock();
-            state.last_use = Instant::now();
+            let now = Instant::now();
+            state.last_use = now;
+            if state.idle_since.is_some() {
+                state.idle_since = Some(now);
+            }
             true
         })
         .await
