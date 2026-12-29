@@ -108,7 +108,10 @@ A token only covers its vaults and operations and is refused, never prompted, ou
 ```bash
 vp create api-credential --title "OpenAI API Key" --vault Personal --clipboard
 some-command-that-prints-a-key | vp create api-credential --title "OpenAI API Key" --vault Personal --stdin
+vp generate --raw | vp create api-credential --title "Webhook Secret" --vault Dev --stdin
 ```
+
+- To mint a new random secret without seeing it, pipe `vp generate --raw` straight into `vp create ... --stdin` (never run `vp generate` by itself when you don't want the secret in your context).
 
 - `--vault` is required. Use the vault the human names, or their documented default; ask if neither exists.
 - Never put the value in an argument, a command substitution or a temporary file, and never read the clipboard into the conversation first.

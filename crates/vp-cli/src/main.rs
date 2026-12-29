@@ -234,6 +234,42 @@ enum Commands {
     /// Create a new credential from private input
     #[command(subcommand)]
     Create(CreateCommands),
+    /// Generate a strong random password, memorable passphrase, or PIN locally
+    Generate {
+        /// Generate a memorable EFF wordlist passphrase instead of random characters
+        #[arg(long, conflicts_with = "pin")]
+        memorable: bool,
+        /// Generate a numeric PIN instead of random characters
+        #[arg(long, conflicts_with = "memorable")]
+        pin: bool,
+        /// Character length (8..=128, default 24) or PIN digits (4..=12, default 6)
+        #[arg(short, long, conflicts_with = "memorable")]
+        length: Option<usize>,
+        /// Omit digits from a random password
+        #[arg(long, conflicts_with_all = ["memorable", "pin"])]
+        no_digits: bool,
+        /// Omit symbols from a random password
+        #[arg(long, conflicts_with_all = ["memorable", "pin"])]
+        no_symbols: bool,
+        /// Allow visually ambiguous characters (0, O, 1, l, I) in a random password
+        #[arg(long, conflicts_with_all = ["memorable", "pin"])]
+        allow_ambiguous: bool,
+        /// Number of words for --memorable (3..=12, default 4)
+        #[arg(short, long, default_value_t = 4, requires = "memorable")]
+        words: usize,
+        /// Word separator for --memorable (default "-")
+        #[arg(short, long, default_value = "-", requires = "memorable")]
+        separator: String,
+        /// Keep words lowercase for --memorable
+        #[arg(long, requires = "memorable")]
+        no_capitalize: bool,
+        /// Omit the digit added to one word for --memorable
+        #[arg(long, requires = "memorable")]
+        no_number: bool,
+        /// Print only the generated password (for piping into `vp create ... --stdin`)
+        #[arg(long)]
+        raw: bool,
+    },
     /// Ask the human to paste a secret that does not exist yet, or values for
     /// named fields of one item (--field); returns only references
     Request {
@@ -827,6 +863,55 @@ fn execute(command: Commands) -> Result<i32, Failure> {
                 .write_all(values[&reference].expose().as_bytes())
                 .and_then(|_| stdout.flush());
             Ok(0)
+        }
+        Commands::Generate {
+            memorable,
+            pin,
+            length,
+            no_digits,
+            no_symbols,
+            allow_ambiguous,
+            words,
+            separator,
+            no_capitalize,
+            no_number,
+            raw,
+        } => {
+            let recipe = if memorable {
+                vp_core::generate::Recipe::Memorable {
+                    words,
+                    separator,
+                    capitalize: !no_capitalize,
+                    number: !no_number,
+                }
+            } else if pin {
+                vp_core::generate::Recipe::Pin {
+                    length: length.unwrap_or(6),
+                }
+            } else {
+                vp_core::generate::Recipe::Random {
+                    length: length.unwrap_or(24),
+                    digits: !no_digits,
+                    symbols: !no_symbols,
+                    avoid_ambiguous: !allow_ambiguous,
+                }
+            };
+            let password = vp_core::generate::generate(&recipe)?;
+            if raw {
+                let mut stdout = std::io::stdout().lock();
+                stdout
+                    .write_all(password.expose().as_bytes())
+                    .and_then(|_| stdout.write_all(b"\n"))
+                    .map_err(|_| Failure::new("Could not write generated password"))?;
+                Ok(0)
+            } else {
+                let entropy = vp_core::generate::entropy(&recipe).round() as u64;
+                print(&serde_json::json!({
+                    "password": password,
+                    "entropyBits": entropy,
+                    "recipe": recipe,
+                }))
+            }
         }
         Commands::Create(CreateCommands::ApiCredential {
             title,

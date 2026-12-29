@@ -2970,3 +2970,119 @@ fn an_agent_cannot_turn_on_phone_unlock_or_unlock_the_vault() {
         false
     );
 }
+
+#[test]
+fn generate_runs_locally_and_pipes_into_create_without_leaking() {
+    // Runs without a daemon or socket at all.
+    let out = Command::new(env!("CARGO_BIN_EXE_vp"))
+        .args(["generate"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let default = json(&out);
+    let pw = default["password"].as_str().unwrap();
+    assert_eq!(pw.chars().count(), 24);
+    assert!(default["entropyBits"].as_u64().unwrap() >= 140);
+    assert_eq!(default["recipe"]["kind"], "random");
+    assert_eq!(default["recipe"]["length"], 24);
+
+    // Memorable passphrase with custom options.
+    let out = Command::new(env!("CARGO_BIN_EXE_vp"))
+        .args([
+            "generate",
+            "--memorable",
+            "--words",
+            "5",
+            "--separator",
+            ".",
+            "--no-capitalize",
+            "--no-number",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let mem = json(&out);
+    let phrase = mem["password"].as_str().unwrap();
+    let parts: Vec<&str> = phrase.split('.').collect();
+    assert_eq!(parts.len(), 5, "{phrase}");
+    assert!(
+        parts
+            .iter()
+            .all(|w| w.chars().all(|c| c.is_ascii_lowercase())),
+        "{phrase}"
+    );
+    assert_eq!(mem["recipe"]["kind"], "memorable");
+
+    // Numeric PIN.
+    let out = Command::new(env!("CARGO_BIN_EXE_vp"))
+        .args(["generate", "--pin", "--length", "8"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let pin = json(&out);
+    let digits = pin["password"].as_str().unwrap();
+    assert_eq!(digits.len(), 8);
+    assert!(digits.chars().all(|c| c.is_ascii_digit()));
+    assert_eq!(pin["recipe"]["kind"], "pin");
+
+    // Bounds validation returns exit 1 with a clear message.
+    for args in [
+        &["generate", "--length", "4"][..],
+        &["generate", "--pin", "--length", "2"],
+        &["generate", "--memorable", "--words", "2"],
+    ] {
+        let bad = Command::new(env!("CARGO_BIN_EXE_vp"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!bad.status.success(), "expected failure for {args:?}");
+        assert!(text(&bad.stderr).starts_with("visipass: "));
+    }
+
+    // `--raw` emits only the password + newline and pipes cleanly into `vp create ... --stdin`.
+    let raw_out = Command::new(env!("CARGO_BIN_EXE_vp"))
+        .args(["generate", "--raw", "--length", "32"])
+        .output()
+        .unwrap();
+    assert!(raw_out.status.success(), "{}", text(&raw_out.stderr));
+    let raw_text = text(&raw_out.stdout);
+    assert!(raw_text.ends_with('\n'));
+    let generated = raw_text.trim_end_matches('\n');
+    assert_eq!(generated.chars().count(), 32);
+
+    let world = World::native(&[
+        Decision::Once,
+        Decision::Once,
+        Decision::Deny,
+        Decision::Once,
+        Decision::Once,
+        Decision::Once,
+    ]);
+    clean(&world.vp(&["init"], None));
+    clean(&world.vp(&["vault", "create", "Dev"], None));
+    let created = world.vp(
+        &[
+            "create",
+            "api-credential",
+            "--title",
+            "Generated Token",
+            "--vault",
+            "Dev",
+            "--stdin",
+        ],
+        Some(&raw_text),
+    );
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    assert!(!text(&created.stdout).contains(generated));
+    assert!(!text(&created.stderr).contains(generated));
+    let receipt = json(&created);
+    let reference = receipt["ref"].as_str().unwrap();
+    assert!(reference.starts_with("vp://"), "{reference}");
+    assert!(reference.ends_with("/credential"), "{reference}");
+    let read = world.vp(&["read", reference], None);
+    assert!(read.status.success(), "{}", text(&read.stderr));
+    assert_eq!(text(&read.stdout), generated);
+    let log = std::fs::read_to_string(world.path("state/access.log")).unwrap();
+    assert!(!log.contains(generated));
+    world.assert_contained();
+}
