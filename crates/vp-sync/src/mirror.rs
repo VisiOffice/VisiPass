@@ -6,7 +6,7 @@
 //! the round once more and it sees the result: a queued file now there with
 //! the same bytes is confirmed, and with other bytes is another machine's.
 
-use crate::{Created, Storage, change_path, devices_in, number_of};
+use crate::{Created, Storage, account_record_suffix, change_path, devices_in, number_of};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -37,6 +37,17 @@ impl<'a> Mirror<'a> {
         for section in ["accounts", "devices", "snapshots"] {
             let dir = format!("{account}/{section}");
             listed.insert(dir.clone(), remote.list(&dir)?);
+        }
+        let own_suffix = account_record_suffix(&position.account_row_hash);
+        for name in listed[&format!("{account}/accounts")]
+            .iter()
+            .filter(|n| n.ends_with(".vpa") && !n.ends_with(&own_suffix))
+            .take(32)
+        {
+            let path = format!("{account}/accounts/{name}");
+            if let Some(bytes) = remote.read(&path)? {
+                mirror.files.get_mut().insert(path, bytes);
+            }
         }
         let own = format!("{account}/devices/{}", hex(&position.device));
         listed.insert(own.clone(), remote.list(&own)?);

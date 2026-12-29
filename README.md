@@ -82,6 +82,7 @@ vp quick-unlock on   # optional: for 8 hours after you type the master password,
                      # again takes your fingerprint or login password (polkit)
 vp lock --full   # lock and end that window
 vp emergency-kit # print your Secret Key and account ID (asks for the master password)
+vp change-password # change your master password in the VisiPass window (fast re-wrap; syncs to other devices)
 vp sync setup ~/Dropbox   # keep the vault in step through a folder your sync service shares;
                           # only encrypted, signed files go there, and VisiPass runs no server
 vp sync join ~/Dropbox    # on another device: your Secret Key and master password open it there

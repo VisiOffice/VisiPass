@@ -1628,6 +1628,72 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                     "next": "Run `vp import op` to copy your 1Password items in. Until then VisiPass serves an empty vault",
                 }))
             }
+            Request::ChangePassword => {
+                if !self.backend.native_status().is_some_and(|s| s.exists) {
+                    return Err(Failure::new(
+                        "There is no VisiPass vault yet. Run `vp init` to create one",
+                    ));
+                }
+                if requester.agent.is_some() {
+                    return Err(Failure::new(
+                        "Only the human can change the master password: ask them to run `vp change-password` in their own terminal",
+                    ));
+                }
+                let window = |mode| Prompt {
+                    who: "VisiPass".into(),
+                    action: "change your master password".into(),
+                    details: vec![],
+                    secrets: vec![],
+                    purpose: None,
+                    timeout_secs: approval::TIMEOUT.as_secs(),
+                    every_time: false,
+                    paste: Some(vp_core::ipc::PasteSpec {
+                        field: None,
+                        mode,
+                        ..Default::default()
+                    }),
+                };
+                let cancelled =
+                    || Failure::new("Changing the password was cancelled; nothing was changed");
+                // Passwords travel only between the VisiPass window and visipassd.
+                let _turn = self.approvals.lock().await;
+                let current = self
+                    .approver
+                    .paste(&window(PasteMode::Unlock {
+                        retry: false,
+                        purpose: Some("change your master password".into()),
+                    }))
+                    .await?
+                    .ok_or_else(cancelled)?;
+                // Verify the current password before asking for the new one twice.
+                self.backend.native_unlock(current.clone()).await?;
+                let first = self
+                    .approver
+                    .paste(&window(PasteMode::ChangePassword { confirm: false }))
+                    .await?
+                    .ok_or_else(cancelled)?;
+                if first.expose().chars().count() < 10 {
+                    return Err(Failure::new(
+                        "Choose a master password of at least 10 characters; nothing was changed",
+                    ));
+                }
+                let second = self
+                    .approver
+                    .paste(&window(PasteMode::ChangePassword { confirm: true }))
+                    .await?
+                    .ok_or_else(cancelled)?;
+                if first.expose() != second.expose() {
+                    return Err(Failure::new(
+                        "The two passwords did not match; nothing was changed",
+                    ));
+                }
+                self.backend.native_change_password(current, first).await?;
+                Ok(json!({
+                    "changed": true,
+                    "secretKey": "unchanged (your existing Emergency Kit still opens this vault)",
+                    "note": "This protects future copies of your vault; anyone who already holds an older copy of the vault file or sync account record and your old password can still open that copy. If sync is on, other devices adopt the new password on their next sync round",
+                }))
+            }
             Request::LockVault { full } => {
                 self.backend.native_lock(full);
                 Ok(json!({ "locked": true, "full": full }))
@@ -2822,6 +2888,7 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                 | Request::MergeItems { .. }
                 | Request::ResolveConflict { .. }
                 | Request::SyncJoin { .. }
+                | Request::ChangePassword
                 | Request::RequestSecret { .. }
                 | Request::RequestFields { .. }
                 | Request::BrowserSave { check: false, .. }

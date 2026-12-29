@@ -183,6 +183,9 @@ pub enum PasteMode {
     },
     /// A new master password (`vp init`); `confirm` is the second entry.
     NewPassword { confirm: bool },
+    /// A new master password replacing the current one (`vp change-password`);
+    /// `confirm` is the second entry.
+    ChangePassword { confirm: bool },
     /// Shows the new Secret Key once, for the Emergency Kit. Answers Cancel.
     ShowKey { key: Secret },
     /// The Secret Key from the Emergency Kit, to open the vault on a new device.
@@ -245,6 +248,14 @@ impl PasteSpec {
             PasteMode::NewPassword { confirm: true } => (
                 "Type the same master password again.".into(),
                 "Create vault",
+            ),
+            PasteMode::ChangePassword { confirm: false } => (
+                "Choose a new master password: at least 10 characters. This protects future copies of your vault; anyone who already holds an older copy and your old password can still open that copy.".into(),
+                "Continue",
+            ),
+            PasteMode::ChangePassword { confirm: true } => (
+                "Type the new master password again.".into(),
+                "Change password",
             ),
             PasteMode::ShowKey { .. } => (KEY_INSTRUCTIONS.into(), "Done"),
             PasteMode::SecretKey => (
@@ -451,6 +462,9 @@ pub enum Request {
     // ---- The native vault ----
     /// Creates VisiPass's own vault; the master password is typed in the VisiPass window.
     InitVault,
+    /// Changes the native vault's master password (§6.3 fast re-wrap); current
+    /// and new passwords are typed in the VisiPass window. Refused to agents.
+    ChangePassword,
     /// Erases the native vault's keys from memory. Without `full`, an open
     /// quick-unlock window keeps the Account Key.
     LockVault {
@@ -768,6 +782,7 @@ impl Request {
             Request::Revoke { .. } => "revoke",
             Request::Log { .. } => "log",
             Request::InitVault => "vault-init",
+            Request::ChangePassword => "change-password",
             Request::LockVault { .. } => "vault-lock",
             Request::QuickUnlock { .. } => "vault-quick-unlock",
             Request::AutoLock { .. } => "vault-auto-lock",

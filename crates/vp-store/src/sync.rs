@@ -43,6 +43,8 @@ pub struct DeviceLog {
 pub struct Position {
     pub account_id: [u8; 16],
     pub ak_generation: u64,
+    pub account_clock: u64,
+    pub account_row_hash: [u8; 32],
     pub device: [u8; 16],
     /// Every ID this device has written under, current last.
     pub mine: Vec<[u8; 16]>,
@@ -58,6 +60,8 @@ impl Unlocked {
         Position {
             account_id: self.account_id,
             ak_generation: self.ak_generation,
+            account_clock: self.local.account_clock,
+            account_row_hash: self.account_row_hash,
             device: self.local.device(),
             mine: self.local.mine.clone(),
             seq: self.local.seq,
@@ -108,7 +112,7 @@ pub fn file_hash(bytes: &[u8]) -> [u8; 32] {
     hash("VisiPass sync file", &[Part::Bytes(bytes)])
 }
 
-fn clock() -> u64 {
+pub(crate) fn clock() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -449,6 +453,11 @@ impl Store {
         {
             return Err(tampered("account row"));
         }
+        let record_clock = if u.local.account_clock > 0 {
+            u.local.account_clock
+        } else {
+            clock()
+        };
         let record = ad(
             "VisiPass account record",
             &[
@@ -458,7 +467,7 @@ impl Store {
                 row.params.part(),
                 Part::Bytes(&row.wrapped_ak),
                 Part::Bytes(&row.keyset),
-                Part::Uint(clock()),
+                Part::Uint(record_clock),
             ],
         );
         let signature = u.signing.sign(&ad(
@@ -468,6 +477,92 @@ impl Store {
         let mut out = record;
         out.extend(signature);
         Ok(out)
+    }
+
+    /// Adopts a newer signed account record from another device (after a
+    /// password change there), replacing `salt`, `params` and `wrapped_ak`
+    /// while keeping the same Account Key and keyset. Returns `true` when the
+    /// local account row changed. Refuses records that do not verify under
+    /// this account's signing key, have parameters out of bounds, or carry a
+    /// clock not newer than what this device already holds.
+    pub fn apply_account_record(&mut self, u: &mut Unlocked, bytes: &[u8]) -> Result<bool> {
+        let refused = |what: &str| Error(format!("An account record was refused ({what})"));
+        if bytes.len() < 64 {
+            return Err(refused("malformed"));
+        }
+        let (record, signature) = bytes.split_at(bytes.len() - 64);
+        let signed = ad("VisiPass account record signature", &[Part::Bytes(record)]);
+        if !vp_crypto::verify(&u.signing.public(), &signed, signature) {
+            return Err(refused("bad signature"));
+        }
+        let parts = vp_crypto::decode("VisiPass account record", record)
+            .map_err(|_| refused("malformed"))?;
+        let [
+            account_id,
+            generation,
+            salt,
+            params,
+            wrapped_ak,
+            keyset,
+            record_clock,
+        ] = parts.as_slice()
+        else {
+            return Err(refused("malformed"));
+        };
+        let account_id: [u8; 16] = account_id.fixed()?;
+        let generation = generation.uint()?;
+        let salt: [u8; 16] = salt.fixed()?;
+        let [m_kib, t, p] = params.list()? else {
+            return Err(refused("malformed"));
+        };
+        let narrow = |v: &Value| -> Result<u32> {
+            u32::try_from(v.uint()?).map_err(|_| refused("bad parameters"))
+        };
+        let params = KdfParams {
+            m_kib: narrow(m_kib)?,
+            t: narrow(t)?,
+            p: narrow(p)?,
+        };
+        params.check()?;
+        let wrapped_ak = wrapped_ak.bytes()?;
+        let keyset = keyset.bytes()?;
+        let record_clock = record_clock.uint()?;
+        if account_id != u.account_id || generation != u.ak_generation {
+            return Err(refused("for another account or key generation"));
+        }
+        let local_row = self.account_row()?;
+        if account_row_hash(
+            &local_row.wrapped_ak,
+            &local_row.params,
+            &local_row.salt,
+            &local_row.keyset,
+        ) != u.account_row_hash
+        {
+            return Err(tampered("account row"));
+        }
+        if keyset != local_row.keyset.as_slice() {
+            return Err(refused("keyset mismatch"));
+        }
+        let new_hash = account_row_hash(wrapped_ak, &params, &salt, keyset);
+        if record_clock <= u.local.account_clock || new_hash == u.account_row_hash {
+            return Ok(false);
+        }
+        let checkpoint = u.checkpoint();
+        let result = (|| {
+            let tx = self.conn.transaction()?;
+            tx.execute(
+                "UPDATE account SET salt = ?1, m_kib = ?2, t = ?3, p = ?4, wrapped_ak = ?5",
+                params![&salt[..], params.m_kib, params.t, params.p, wrapped_ak],
+            )?;
+            u.account_row_hash = new_hash;
+            u.local.account_clock = record_clock;
+            commit(&self.sequence_file, u, &[], tx)
+        })();
+        if let Err(e) = result {
+            u.restore(checkpoint);
+            return Err(e);
+        }
+        Ok(true)
     }
 
     /// Makes this device's vault from an account record, given the master
@@ -541,7 +636,7 @@ impl Store {
         let mut out_of_bounds = false;
         // Each try costs a full password derivation, so a folder stuffed with
         // records cannot make joining take forever.
-        for (_, row, record, signature) in parsed.into_iter().take(MAX_RECORDS) {
+        for (record_clock, row, record, signature) in parsed.into_iter().take(MAX_RECORDS) {
             if row.params.check().is_err() {
                 out_of_bounds = true;
                 continue;
@@ -570,7 +665,7 @@ impl Store {
             if !vp_crypto::verify(&signing.public(), &signed, &signature) {
                 continue;
             }
-            return Store::create_with(path, sequence_file, row, ak, signing);
+            return Store::create_with(path, sequence_file, row, ak, signing, record_clock);
         }
         Err(Error(if out_of_bounds {
             "The account record asks for password parameters out of bounds; it was refused".into()

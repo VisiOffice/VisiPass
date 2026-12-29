@@ -176,6 +176,23 @@ fn snapshot_path(account: &str, device: &[u8; 16], seq: u64) -> String {
     )
 }
 
+pub(crate) fn account_record_suffix(hash: &[u8; 32]) -> String {
+    format!("-{}.vpa", hex(&hash[..8]))
+}
+
+fn account_record_path(
+    account: &str,
+    device: &[u8; 16],
+    generation: u64,
+    hash: &[u8; 32],
+) -> String {
+    format!(
+        "{account}/accounts/{}-{generation}-{}",
+        hex(device),
+        hex(&hash[..8])
+    ) + ".vpa"
+}
+
 /// Every numbered file of one device in a directory, in order.
 fn numbered_files(storage: &dyn Storage, dir: &str, extension: &str) -> Result<Vec<u64>> {
     let mut seqs: Vec<u64> = storage
@@ -231,10 +248,11 @@ pub fn setup(store: &mut Store, u: &mut Unlocked, storage: &dyn Storage) -> Resu
     let position = u.position();
     let account = hex(&position.account_id);
     let record = store.account_record(u)?;
-    let name = format!(
-        "{account}/accounts/{}-{}.vpa",
-        hex(&position.device),
-        position.ak_generation
+    let name = account_record_path(
+        &account,
+        &position.device,
+        position.ak_generation,
+        &position.account_row_hash,
     );
     storage.create(&name, &record)?;
     // Not only on first setup: this storage may be new to a device that wrote
@@ -256,10 +274,41 @@ pub fn round(store: &mut Store, u: &mut Unlocked, storage: &dyn Storage) -> Resu
     let account = hex(&u.position().account_id);
     // A folder whose sync service is not running (an unmounted drive, say)
     // must not quietly become a second, separate sync folder.
-    if storage.list(&format!("{account}/accounts"))?.is_empty() {
+    let account_files = storage.list(&format!("{account}/accounts"))?;
+    if account_files.is_empty() {
         return Err(Error(
             "The sync storage does not hold this vault's account record. Is the folder available on this device? Run `vp sync setup <folder>` to start over".into(),
         ));
+    }
+
+    // Adopt any newer signed account record (e.g. a master password change on
+    // another device). Half-copied or foreign records are skipped and retried.
+    for name in account_files.iter().filter(|n| n.ends_with(".vpa")) {
+        if name.ends_with(&account_record_suffix(&u.position().account_row_hash)) {
+            continue;
+        }
+        if let Some(bytes) = storage.read(&format!("{account}/accounts/{name}"))? {
+            let _ = store.apply_account_record(u, &bytes);
+        }
+    }
+    // Publish this device's account record after a password change if the
+    // storage does not already hold it.
+    let pos = u.position();
+    if pos.account_clock > 0
+        && !account_files
+            .iter()
+            .any(|n| n.ends_with(&account_record_suffix(&pos.account_row_hash)))
+    {
+        let record = store.account_record(u)?;
+        let path = account_record_path(
+            &account,
+            &pos.device,
+            pos.ak_generation,
+            &pos.account_row_hash,
+        );
+        if matches!(storage.create(&path, &record)?, Created::Written) {
+            report.written += 1;
+        }
     }
 
     // Another machine writing under this device's ID shows up as files this

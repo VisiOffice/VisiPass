@@ -235,6 +235,19 @@ impl<U: Unlock> Backend for Routed<U> {
         self.native.confirm_password(password).await
     }
 
+    async fn native_change_password(
+        &self,
+        current: Secret,
+        new_password: Secret,
+    ) -> Result<(), Failure> {
+        if !self.native.exists() {
+            return Err(Failure::new(
+                "Create your VisiPass vault first with `vp init`",
+            ));
+        }
+        self.native.change_password(current, new_password).await
+    }
+
     async fn native_import(&self, vault: Option<String>) -> Result<Value, Failure> {
         if !self.native.exists() {
             return Err(Failure::new(

@@ -2373,6 +2373,82 @@ fn the_emergency_kit_needs_the_password_and_never_reaches_the_caller() {
 }
 
 #[test]
+fn change_password_is_human_only_and_never_leaks_either_password() {
+    let old_pw = "sentinel-old-master-passphrase";
+    let new_pw = "sentinel-new-master-passphrase";
+    let world = World::native(&[
+        // init: password, confirmation, Secret Key window
+        Decision::Once,
+        Decision::Once,
+        Decision::Deny,
+        // change-password (mismatched confirm): current, first, mismatch
+        Decision::Once,
+        Decision::Once,
+        Decision::Once,
+        // change-password (success): current, new, new
+        Decision::Once,
+        Decision::Once,
+        Decision::Once,
+        // emergency-kit with old password (fails), then with new password (succeeds)
+        Decision::Once,
+        Decision::Once,
+    ]);
+    world.approver.2.lock().unwrap().extend([
+        old_pw.to_string(),
+        old_pw.to_string(),
+        // mismatched attempt
+        old_pw.to_string(),
+        new_pw.to_string(),
+        "different-confirmation-pw".to_string(),
+        // real change
+        old_pw.to_string(),
+        new_pw.to_string(),
+        new_pw.to_string(),
+        // verify old rejected, new accepted
+        old_pw.to_string(),
+        new_pw.to_string(),
+    ]);
+    clean(&world.vp(&["init"], None));
+
+    // Mismatch leaves the password unchanged.
+    let mismatch = world.vp(&["change-password"], None);
+    assert!(!mismatch.status.success());
+    assert!(text(&mismatch.stderr).contains("did not match"));
+
+    // Successful change never prints either password.
+    let changed = world.vp(&["change-password"], None);
+    clean(&changed);
+    let body = json(&changed);
+    assert_eq!(body["changed"], true);
+    for stream in [&changed.stdout, &changed.stderr] {
+        let s = text(stream);
+        assert!(!s.contains(old_pw), "old password leaked: {s}");
+        assert!(!s.contains(new_pw), "new password leaked: {s}");
+    }
+
+    // Old password no longer unlocks; new password does.
+    let old_check = world.vp(&["emergency-kit"], None);
+    assert!(!old_check.status.success());
+    let new_check = world.vp(&["emergency-kit"], None);
+    clean(&new_check);
+    assert_eq!(json(&new_check)["opened"], true);
+
+    let log = std::fs::read_to_string(world.path("state/access.log")).unwrap_or_default();
+    assert!(!log.contains(old_pw));
+    assert!(!log.contains(new_pw));
+    assert!(log.contains("\"request\":\"change-password\""));
+
+    // Agents are refused before any prompt opens.
+    let agent = World::native_agent(&[Decision::Once, Decision::Once, Decision::Deny]);
+    clean(&agent.vp(&["init"], None));
+    let asked = agent.approver.asked();
+    let refused = agent.vp(&["change-password"], None);
+    assert!(!refused.status.success());
+    assert!(text(&refused.stderr).contains("Only the human"));
+    assert_eq!(agent.approver.asked(), asked);
+}
+
+#[test]
 fn kamal_fetch_is_one_approval_in_kamals_format_and_fails_closed() {
     let world = World::new(&[Decision::Once, Decision::Once]);
     let fetched = world.vp(
