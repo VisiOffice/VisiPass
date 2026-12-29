@@ -118,6 +118,10 @@ impl Fake {
                 Some(bytes) => (200, "", bytes.clone()),
                 None => code(404, "NoSuchKey"),
             },
+            "DELETE" => {
+                objects.remove(&key);
+                (204, "", Vec::new())
+            }
             "HEAD" => match objects.get(&key) {
                 Some(_) => (
                     200,

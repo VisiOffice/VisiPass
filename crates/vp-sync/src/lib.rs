@@ -46,6 +46,12 @@ pub trait Storage {
     fn read(&self, path: &str) -> Result<Option<Vec<u8>>>;
     /// Writes a new file, never replacing one.
     fn create(&self, path: &str, bytes: &[u8]) -> Result<Created>;
+    /// Deletes a superseded file (e.g. an older account record after a password
+    /// change). Optional: storages that do not support deletion may leave it as
+    /// a no-op because `Store::join` independently rejects superseded records.
+    fn remove(&self, _path: &str) -> Result<()> {
+        Ok(())
+    }
     /// When the storage last changed the file, as it says.
     fn modified(&self, path: &str) -> Option<SystemTime>;
 }
@@ -144,6 +150,15 @@ impl Storage for Folder {
             let _ = dir.sync_all();
         }
         placed
+    }
+
+    fn remove(&self, relative: &str) -> Result<()> {
+        let path = self.path(relative);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(io("remove", &path)),
+        }
     }
 
     fn modified(&self, relative: &str) -> Option<SystemTime> {
@@ -292,22 +307,42 @@ pub fn round(store: &mut Store, u: &mut Unlocked, storage: &dyn Storage) -> Resu
         }
     }
     // Publish this device's account record after a password change if the
-    // storage does not already hold it.
+    // storage does not already hold it, then clean up this device's own older
+    // account records so the old wrapping does not linger in the folder.
     let pos = u.position();
-    if pos.account_clock > 0
-        && !account_files
-            .iter()
-            .any(|n| n.ends_with(&account_record_suffix(&pos.account_row_hash)))
-    {
-        let record = store.account_record(u)?;
-        let path = account_record_path(
-            &account,
-            &pos.device,
-            pos.ak_generation,
-            &pos.account_row_hash,
-        );
-        if matches!(storage.create(&path, &record)?, Created::Written) {
-            report.written += 1;
+    if pos.account_clock > 0 {
+        let current_suffix = account_record_suffix(&pos.account_row_hash);
+        let have_current = if account_files.iter().any(|n| n.ends_with(&current_suffix)) {
+            true
+        } else {
+            let record = store.account_record(u)?;
+            let path = account_record_path(
+                &account,
+                &pos.device,
+                pos.ak_generation,
+                &pos.account_row_hash,
+            );
+            match storage.create(&path, &record)? {
+                Created::Written => {
+                    report.written += 1;
+                    true
+                }
+                Created::Exists(_) | Created::Queued => true,
+            }
+        };
+        if have_current {
+            for name in account_files
+                .iter()
+                .filter(|n| n.ends_with(".vpa") && !n.ends_with(&current_suffix))
+            {
+                let own_record = pos
+                    .mine
+                    .iter()
+                    .any(|id| name.starts_with(&format!("{}-", hex(id))));
+                if own_record {
+                    let _ = storage.remove(&format!("{account}/accounts/{name}"));
+                }
+            }
         }
     }
 

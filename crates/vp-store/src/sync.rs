@@ -636,7 +636,9 @@ impl Store {
         let mut out_of_bounds = false;
         // Each try costs a full password derivation, so a folder stuffed with
         // records cannot make joining take forever.
-        for (record_clock, row, record, signature) in parsed.into_iter().take(MAX_RECORDS) {
+        for (idx, (record_clock, row, record, signature)) in
+            parsed.iter().take(MAX_RECORDS).enumerate()
+        {
             if row.params.check().is_err() {
                 out_of_bounds = true;
                 continue;
@@ -661,11 +663,40 @@ impl Store {
                 continue;
             };
             let signing = SigningKey::from_seed(&seed)?;
-            let signed = ad("VisiPass account record signature", &[Part::Bytes(&record)]);
-            if !vp_crypto::verify(&signing.public(), &signed, &signature) {
+            let signed = ad("VisiPass account record signature", &[Part::Bytes(record)]);
+            if !vp_crypto::verify(&signing.public(), &signed, signature) {
                 continue;
             }
-            return Store::create_with(path, sequence_file, row, ak, signing, record_clock);
+            // Refuse an older record if any newer record for this account is
+            // signed by the same account key (e.g. after a password change).
+            let superseded = parsed.iter().enumerate().any(
+                |(other_idx, (other_clock, other_row, other_record, other_sig))| {
+                    other_idx != idx
+                        && *other_clock > *record_clock
+                        && other_row.account_id == row.account_id
+                        && vp_crypto::verify(
+                            &signing.public(),
+                            &ad(
+                                "VisiPass account record signature",
+                                &[Part::Bytes(other_record)],
+                            ),
+                            other_sig,
+                        )
+                },
+            );
+            if superseded {
+                return Err(Error(
+                    "This master password was changed; use the new one".into(),
+                ));
+            }
+            return Store::create_with(
+                path,
+                sequence_file,
+                row.clone(),
+                ak,
+                signing,
+                *record_clock,
+            );
         }
         Err(Error(if out_of_bounds {
             "The account record asks for password parameters out of bounds; it was refused".into()

@@ -755,6 +755,7 @@ type VaultRow = (String, u64, Vec<u8>, Vec<u8>, u64, Vec<u8>, Vec<u8>, u64);
 /// vault_id, item_id, rev, parents, head, overview, details
 type RevisionRow = (String, String, Rev, Vec<u8>, bool, Option<Vec<u8>>, Vec<u8>);
 
+#[derive(Clone)]
 struct AccountRow {
     account_id: [u8; 16],
     format: u64,

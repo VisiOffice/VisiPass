@@ -19,6 +19,7 @@ pub struct Mirror<'a> {
     files: RefCell<HashMap<String, Vec<u8>>>,
     modified: HashMap<String, SystemTime>,
     outgoing: RefCell<Vec<(String, Vec<u8>)>>,
+    removals: RefCell<Vec<String>>,
 }
 
 impl<'a> Mirror<'a> {
@@ -32,6 +33,7 @@ impl<'a> Mirror<'a> {
             files: RefCell::default(),
             modified: HashMap::new(),
             outgoing: RefCell::default(),
+            removals: RefCell::default(),
         };
         let mut listed = HashMap::new();
         for section in ["accounts", "devices", "snapshots"] {
@@ -89,10 +91,12 @@ impl<'a> Mirror<'a> {
     }
 
     pub fn has_outgoing(&self) -> bool {
-        !self.outgoing.borrow().is_empty()
+        !self.outgoing.borrow().is_empty() || !self.removals.borrow().is_empty()
     }
 
     /// Delivers what the round queued; how many files are new in the storage.
+    /// Removals run only after every create succeeds, so a newer account record
+    /// is always in place before an older one is removed.
     pub fn send(&self) -> Result<usize> {
         let mut written = 0;
         for (path, bytes) in self.outgoing.take() {
@@ -105,6 +109,9 @@ impl<'a> Mirror<'a> {
                     self.files.borrow_mut().insert(path, there);
                 }
             }
+        }
+        for path in self.removals.take() {
+            let _ = self.remote.remove(&path);
         }
         Ok(written)
     }
@@ -136,6 +143,20 @@ impl Storage for Mirror<'_> {
             }
         }
         Ok(Created::Queued)
+    }
+
+    fn remove(&self, path: &str) -> Result<()> {
+        let mut removals = self.removals.borrow_mut();
+        if !removals.iter().any(|p| p == path) {
+            removals.push(path.to_string());
+        }
+        self.files.borrow_mut().remove(path);
+        if let Some((dir, name)) = path.rsplit_once('/')
+            && let Some(names) = self.listed.borrow_mut().get_mut(dir)
+        {
+            names.retain(|n| n != name);
+        }
+        Ok(())
     }
 
     fn modified(&self, path: &str) -> Option<SystemTime> {

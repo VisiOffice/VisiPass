@@ -459,6 +459,35 @@ fn changing_password_rewraps_ak_and_adopts_only_newer_signed_records() {
             .apply_account_record(&mut unlocked, &tampered)
             .is_err()
     );
+
+    // Joining with the old password is refused when a newer signed record for
+    // the same account is present (even if the older record is still there).
+    let join_dir = tempfile::tempdir().unwrap();
+    let join_db = join_dir.path().join("join.vpdb");
+    let join_seq = join_dir.path().join("join.seq");
+    let err = Store::join(
+        &join_db,
+        &join_seq,
+        &[before.clone(), after.clone()],
+        "hunter2!",
+        &secret,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err.0, "This master password was changed; use the new one");
+    assert!(!join_db.exists());
+
+    // A forged record with a tampered signature cannot block joining with the
+    // real password, while the valid new record joins cleanly.
+    let (joined_store, _) = Store::join(
+        &join_db,
+        &join_seq,
+        &[before, tampered, after],
+        "brand-new-master-password",
+        &secret,
+    )
+    .unwrap();
+    drop(joined_store);
     drop(store);
 
     // Reopening rejects the old password and unlocks with the new one.

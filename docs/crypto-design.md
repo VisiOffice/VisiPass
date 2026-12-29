@@ -930,9 +930,11 @@ Implemented (2026-10-12), with tests that attack it (`crates/vp-store/tests`, `c
 
 - §6.3 fast password change (`vp change-password`): refused to agents, checks the current master
   password afresh, re-wraps AK with a fresh salt, updates the signed account manifest and verifies
-  the committed row reads back; publishes a new signed `.vpa` account record during sync so newly
-  joining and existing synced devices adopt it (refusing any record with an older clock or bad
-  signature).
+  the committed row reads back; publishes a new signed `.vpa` account record during sync, cleans up
+  the device's own older `.vpa` records, and refuses to join with any older record when a newer
+  record signed by the same account key is present. Note: once a password change records
+  `account_clock` in the device state, older VisiPass binaries that predate `vp change-password`
+  cannot open that device's vault file.
 
 Not yet: §5.2 Recovery Key; §6.1 `memfd_secret`/`mlock`; §6.3 full key rotation (new AK, VKs and
 keyset); §7.5 files; §9 fingerprints; §10 log signing; §11.2, §11.3.

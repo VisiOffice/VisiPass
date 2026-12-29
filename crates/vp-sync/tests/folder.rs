@@ -300,15 +300,43 @@ fn a_password_change_reaches_existing_and_newly_joining_devices() {
     vp_sync::setup(&mut a.store, &mut a.u, &folder).unwrap();
     let mut b = Device::join(&folder);
 
-    // Device A changes the master password and syncs a new signed .vpa record.
+    // Device A changes the master password and syncs a new signed .vpa record,
+    // cleaning up its own older .vpa record.
+    let account = vp_store::hex(&a.u.position().account_id);
+    let old_names = folder.list(&format!("{account}/accounts")).unwrap();
+    assert_eq!(old_names.len(), 1);
+    let old_record = folder
+        .read(&format!("{account}/accounts/{}", old_names[0]))
+        .unwrap()
+        .unwrap();
+
     let new_pw = "a-brand-new-passphrase";
     a.store
         .change_password(&mut a.u, new_pw, &secret())
         .unwrap();
     let report = a.round(&folder);
     assert_eq!(report.written, 1);
+    let current_names = folder.list(&format!("{account}/accounts")).unwrap();
+    assert_eq!(
+        current_names.len(),
+        1,
+        "older account record was cleaned up"
+    );
+    assert_ne!(current_names[0], old_names[0]);
     // A second round writes nothing more once the record is already in storage.
     assert_eq!(a.round(&folder).written, 0);
+
+    // A new device cannot join with the old password even if the old .vpa is
+    // restored from storage history alongside the new one.
+    folder
+        .create(&format!("{account}/accounts/{}", old_names[0]), &old_record)
+        .unwrap();
+    let (_old_dir, old_db, old_seq) = paths();
+    let err = vp_sync::join(&folder, &old_db, &old_seq, PASSWORD, &secret())
+        .err()
+        .unwrap();
+    assert_eq!(err.0, "This master password was changed; use the new one");
+    assert!(!old_db.exists());
 
     // Existing Device B adopts the new password on its next sync round.
     b.round(&folder);
