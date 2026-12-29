@@ -424,3 +424,79 @@ fn putting_back_a_phone_is_detected() {
         .unwrap();
     assert!(f.unlock_error().contains("integrity check"));
 }
+
+#[test]
+fn changing_password_rewraps_ak_and_adopts_only_newer_signed_records() {
+    let f = Fixture::new();
+    f.populated();
+    let secret = f.secret();
+
+    let mut store = f.store();
+    let mut unlocked = store.unlock("hunter2!", &secret).unwrap();
+    let before = store.account_record(&unlocked).unwrap();
+    let old_salt: Vec<u8> = Connection::open(&f.db)
+        .unwrap()
+        .query_row("SELECT salt FROM account", [], |r| r.get(0))
+        .unwrap();
+
+    store
+        .change_password(&mut unlocked, "brand-new-master-password", &secret)
+        .unwrap();
+    let after = store.account_record(&unlocked).unwrap();
+    let new_salt: Vec<u8> = Connection::open(&f.db)
+        .unwrap()
+        .query_row("SELECT salt FROM account", [], |r| r.get(0))
+        .unwrap();
+    assert_ne!(old_salt, new_salt, "every re-wrap draws a fresh salt");
+
+    // Replaying the older record is ignored; a tampered record is refused.
+    assert!(!store.apply_account_record(&mut unlocked, &before).unwrap());
+    let mut tampered = after.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    assert!(
+        store
+            .apply_account_record(&mut unlocked, &tampered)
+            .is_err()
+    );
+
+    // Joining with the old password is refused when a newer signed record for
+    // the same account is present (even if the older record is still there).
+    let join_dir = tempfile::tempdir().unwrap();
+    let join_db = join_dir.path().join("join.vpdb");
+    let join_seq = join_dir.path().join("join.seq");
+    let err = Store::join(
+        &join_db,
+        &join_seq,
+        &[before.clone(), after.clone()],
+        "hunter2!",
+        &secret,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err.0, "This master password was changed; use the new one");
+    assert!(!join_db.exists());
+
+    // A forged record with a tampered signature cannot block joining with the
+    // real password, while the valid new record joins cleanly.
+    let (joined_store, _) = Store::join(
+        &join_db,
+        &join_seq,
+        &[before, tampered, after],
+        "brand-new-master-password",
+        &secret,
+    )
+    .unwrap();
+    drop(joined_store);
+    drop(store);
+
+    // Reopening rejects the old password and unlocks with the new one.
+    let store = f.store();
+    assert!(store.unlock("hunter2!", &secret).is_err());
+    let unlocked = store.unlock("brand-new-master-password", &secret).unwrap();
+    let heads = unlocked.heads("V1", "A");
+    assert_eq!(
+        &*store.details(&unlocked, "V1", "A", &heads[0]).unwrap(),
+        b"secret a2"
+    );
+}

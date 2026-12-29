@@ -165,6 +165,16 @@ pub trait Backend: Send + Sync + 'static {
         async { Err(Failure::new(NO_NATIVE)) }
     }
 
+    /// Re-wraps the Account Key under a new master password (§6.3 fast change),
+    /// after verifying the current one afresh.
+    fn native_change_password(
+        &self,
+        _current: Secret,
+        _new_password: Secret,
+    ) -> impl Future<Output = Result<(), Failure>> + Send {
+        async { Err(Failure::new(NO_NATIVE)) }
+    }
+
     /// Copies 1Password vaults (all, or the one named) into the native vault.
     fn native_import(
         &self,

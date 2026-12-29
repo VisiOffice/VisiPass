@@ -1367,6 +1367,52 @@ impl<U: Unlock> NativeBackend<U> {
         self.inner.state().quiet_until = Some(Instant::now() + self.inner.quiet_after_cancel);
     }
 
+    /// Changes the master password (§6.3 fast re-wrap) after checking `current`
+    /// afresh against the vault on disk. Keeps the Secret Key, Account Key and
+    /// vault keys unchanged, verifies the committed wrapping reads back, and
+    /// wakes sync so the new signed account record reaches other devices.
+    pub async fn change_password(
+        &self,
+        current: Secret,
+        new_password: Secret,
+    ) -> Result<(), Failure> {
+        if new_password.expose().chars().count() < 10 {
+            return Err(Failure::new(
+                "Choose a master password of at least 10 characters",
+            ));
+        }
+        let _gate = self.inner.gate.lock().await;
+        self.open_store()?;
+        let secret_key = self.secret_key()?;
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut state = inner.state();
+            let store = state.store.as_ref().expect("opened above");
+            let verified = store
+                .unlock(current.expose(), &secret_key)
+                .map_err(failure)?;
+            if state.opened.is_none() {
+                let opened = load(store, verified)?;
+                state.opened_with_password(opened);
+            } else {
+                let now = Instant::now();
+                state.password_at = Some(unix_now());
+                state.last_use = now;
+                state.window_end = state.quick_unlock.map(|window| now + window);
+            }
+            let State { store, opened, .. } = &mut *state;
+            let store = store.as_mut().expect("opened above");
+            let opened = opened.as_mut().expect("opened above");
+            store
+                .change_password(&mut opened.unlocked, new_password.expose(), &secret_key)
+                .map_err(failure)
+        })
+        .await
+        .map_err(|_| Failure::new("Changing the password failed"))??;
+        self.inner.changed.notify_one();
+        Ok(())
+    }
+
     /// Checks the master password afresh, without changing whether the vault is
     /// unlocked, and returns what the Emergency Kit shows.
     pub async fn emergency_kit(&self, password: Secret) -> Result<EmergencyKit, Failure> {

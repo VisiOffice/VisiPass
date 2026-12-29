@@ -6,7 +6,7 @@
 //! the round once more and it sees the result: a queued file now there with
 //! the same bytes is confirmed, and with other bytes is another machine's.
 
-use crate::{Created, Storage, change_path, devices_in, number_of};
+use crate::{Created, Storage, account_record_suffix, change_path, devices_in, number_of};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -19,6 +19,7 @@ pub struct Mirror<'a> {
     files: RefCell<HashMap<String, Vec<u8>>>,
     modified: HashMap<String, SystemTime>,
     outgoing: RefCell<Vec<(String, Vec<u8>)>>,
+    removals: RefCell<Vec<String>>,
 }
 
 impl<'a> Mirror<'a> {
@@ -32,11 +33,23 @@ impl<'a> Mirror<'a> {
             files: RefCell::default(),
             modified: HashMap::new(),
             outgoing: RefCell::default(),
+            removals: RefCell::default(),
         };
         let mut listed = HashMap::new();
         for section in ["accounts", "devices", "snapshots"] {
             let dir = format!("{account}/{section}");
             listed.insert(dir.clone(), remote.list(&dir)?);
+        }
+        let own_suffix = account_record_suffix(&position.account_row_hash);
+        for name in listed[&format!("{account}/accounts")]
+            .iter()
+            .filter(|n| n.ends_with(".vpa") && !n.ends_with(&own_suffix))
+            .take(32)
+        {
+            let path = format!("{account}/accounts/{name}");
+            if let Some(bytes) = remote.read(&path)? {
+                mirror.files.get_mut().insert(path, bytes);
+            }
         }
         let own = format!("{account}/devices/{}", hex(&position.device));
         listed.insert(own.clone(), remote.list(&own)?);
@@ -78,10 +91,12 @@ impl<'a> Mirror<'a> {
     }
 
     pub fn has_outgoing(&self) -> bool {
-        !self.outgoing.borrow().is_empty()
+        !self.outgoing.borrow().is_empty() || !self.removals.borrow().is_empty()
     }
 
     /// Delivers what the round queued; how many files are new in the storage.
+    /// Removals run only after every create succeeds, so a newer account record
+    /// is always in place before an older one is removed.
     pub fn send(&self) -> Result<usize> {
         let mut written = 0;
         for (path, bytes) in self.outgoing.take() {
@@ -94,6 +109,9 @@ impl<'a> Mirror<'a> {
                     self.files.borrow_mut().insert(path, there);
                 }
             }
+        }
+        for path in self.removals.take() {
+            let _ = self.remote.remove(&path);
         }
         Ok(written)
     }
@@ -125,6 +143,20 @@ impl Storage for Mirror<'_> {
             }
         }
         Ok(Created::Queued)
+    }
+
+    fn remove(&self, path: &str) -> Result<()> {
+        let mut removals = self.removals.borrow_mut();
+        if !removals.iter().any(|p| p == path) {
+            removals.push(path.to_string());
+        }
+        self.files.borrow_mut().remove(path);
+        if let Some((dir, name)) = path.rsplit_once('/')
+            && let Some(names) = self.listed.borrow_mut().get_mut(dir)
+        {
+            names.retain(|n| n != name);
+        }
+        Ok(())
     }
 
     fn modified(&self, path: &str) -> Option<SystemTime> {

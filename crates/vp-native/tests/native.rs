@@ -1318,3 +1318,49 @@ async fn renaming_back_and_forth_keeps_each_old_name_once() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn changing_the_master_password_checks_the_current_one_and_keeps_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = created(&dir).await;
+    let new_pw = "a-different-master-passphrase";
+
+    // Wrong current password or short new password leaves the vault unchanged.
+    assert!(
+        backend
+            .change_password(
+                Secret::new("wrong-password".into()),
+                Secret::new(new_pw.into())
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        backend
+            .change_password(Secret::new(PASSWORD.into()), Secret::new("short".into()))
+            .await
+            .is_err()
+    );
+
+    backend
+        .change_password(Secret::new(PASSWORD.into()), Secret::new(new_pw.into()))
+        .await
+        .unwrap();
+    drop(backend);
+
+    // Reopening rejects the old password and opens with the new one.
+    let bad = NativeBackend::with_params(paths(&dir), Scripted::new(vec![Some(PASSWORD)]), CHEAP);
+    assert!(
+        bad.confirm_password(Secret::new(PASSWORD.into()))
+            .await
+            .is_err()
+    );
+
+    let reopened =
+        NativeBackend::with_params(paths(&dir), Scripted::new(vec![Some(new_pw)]), CHEAP);
+    let value = reopened
+        .resolve(&[SecretRef::parse("vp://Private/Example/password").unwrap()])
+        .await
+        .unwrap();
+    assert_eq!(value[0].expose(), SENTINEL);
+}

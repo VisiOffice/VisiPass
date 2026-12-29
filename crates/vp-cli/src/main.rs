@@ -332,6 +332,8 @@ enum Commands {
     /// Open your printable Emergency Kit (Secret Key and account ID) in the browser.
     /// Asks for the master password; the kit is never printed here
     EmergencyKit,
+    /// Change your VisiPass vault's master password in the VisiPass window. Agents cannot
+    ChangePassword,
     /// Unlock with your fingerprint or login password after a lock, for some hours
     /// after each master-password unlock
     #[command(subcommand)]
@@ -998,6 +1000,7 @@ fn execute(command: Commands) -> Result<i32, Failure> {
             Err(_) => print(&serde_json::json!({ "locked": true, "full": true })),
         },
         Commands::EmergencyKit => print(&client::call(Request::EmergencyKit)?),
+        Commands::ChangePassword => print(&client::call(Request::ChangePassword)?),
         Commands::KamalFetch {
             from,
             allow_empty,

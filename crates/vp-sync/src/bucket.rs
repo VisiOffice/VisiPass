@@ -428,6 +428,14 @@ impl Storage for Bucket {
         }
     }
 
+    fn remove(&self, relative: &str) -> Result<()> {
+        let reply = self.send("DELETE", Some(&self.key(relative)), &[], None, false)?;
+        match reply.status {
+            200 | 204 | 404 => Ok(()),
+            _ => Err(self.failed(&reply)),
+        }
+    }
+
     fn modified(&self, relative: &str) -> Option<SystemTime> {
         let reply = self
             .send("HEAD", Some(&self.key(relative)), &[], None, false)

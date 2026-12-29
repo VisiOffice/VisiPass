@@ -196,6 +196,9 @@ pub(crate) struct Local {
     /// the phones key ([`Unlocked::phones`]). Never synced: another device
     /// pairs on its own.
     pub phones: BTreeMap<[u8; 16], Vec<u8>>,
+    /// Clock of the latest password change or adopted account record (§6.3, §11.1).
+    /// Zero until the password is changed or a device joins from a stamped record.
+    pub account_clock: u64,
 }
 
 impl Local {
@@ -209,6 +212,7 @@ impl Local {
             snapshot: None,
             peers: BTreeMap::new(),
             phones: BTreeMap::new(),
+            account_clock: 0,
         }
     }
 
@@ -239,9 +243,10 @@ impl Local {
             Part::List(snapshot),
             Part::List(peers),
         ];
-        // Only when there are some, so a device with no phones keeps the
-        // encoding earlier versions read.
-        if !self.phones.is_empty() {
+        // Keep earlier encodings unchanged when neither phones nor an account
+        // clock are set: 7 elements (plain), 8 (+ non-empty phones), or 9
+        // (+ phones, possibly empty, + non-zero account_clock).
+        if !self.phones.is_empty() || self.account_clock > 0 {
             parts.push(Part::List(
                 self.phones
                     .iter()
@@ -249,19 +254,29 @@ impl Local {
                     .collect(),
             ));
         }
+        if self.account_clock > 0 {
+            parts.push(Part::Uint(self.account_clock));
+        }
         ad("VisiPass device state", &parts)
     }
 
     fn decode(bytes: &[u8]) -> Result<Self> {
         let bad = |_| tampered("device state");
         let parts = vp_crypto::decode("VisiPass device state", bytes).map_err(bad)?;
-        // Phones come eighth, and only when there are some.
-        let (parts, phones) = match parts.as_slice() {
+        // Optional trailing fields: phones (8th), account_clock (9th, non-zero).
+        let (parts, phones, account_clock) = match parts.as_slice() {
+            [rest @ .., phones, clock] if parts.len() == 9 => {
+                let clock = clock.uint()?;
+                if clock == 0 {
+                    return Err(tampered("device state"));
+                }
+                (rest, phones.list()?, clock)
+            }
             [rest @ .., phones] if parts.len() == 8 => match phones.list()? {
                 [] => return Err(tampered("device state")),
-                phones => (rest, phones),
+                phones => (rest, phones, 0),
             },
-            rest => (rest, &[][..]),
+            rest => (rest, &[][..], 0),
         };
         let [mine, next_rev, exported, seq, head, snapshot, peers] = parts else {
             return Err(tampered("device state"));
@@ -309,6 +324,7 @@ impl Local {
             },
             peers: peer_map,
             phones: phone_map,
+            account_clock,
         })
     }
 }
@@ -506,6 +522,7 @@ fn derive(ak: &Key, label: &str, account_id: &[u8; 16], generation: u64) -> Key 
 /// The parts of [`Unlocked`] a failed transaction must put back.
 struct Checkpoint {
     sequence: u64,
+    account_row_hash: [u8; 32],
     local: Local,
     /// Each vault's sequence, origin, attributes hash and revisions.
     vaults: BTreeMap<String, (u64, u64, [u8; 32], Revisions)>,
@@ -515,6 +532,7 @@ impl Unlocked {
     fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
             sequence: self.sequence,
+            account_row_hash: self.account_row_hash,
             local: self.local.clone(),
             vaults: self
                 .vaults
@@ -531,6 +549,7 @@ impl Unlocked {
 
     fn restore(&mut self, c: Checkpoint) {
         self.sequence = c.sequence;
+        self.account_row_hash = c.account_row_hash;
         self.local = c.local;
         self.vaults.retain(|id, _| c.vaults.contains_key(id));
         for (id, (sequence, origin, attrs_hash, revisions)) in c.vaults {
@@ -736,6 +755,7 @@ type VaultRow = (String, u64, Vec<u8>, Vec<u8>, u64, Vec<u8>, Vec<u8>, u64);
 /// vault_id, item_id, rev, parents, head, overview, details
 type RevisionRow = (String, String, Rev, Vec<u8>, bool, Option<Vec<u8>>, Vec<u8>);
 
+#[derive(Clone)]
 struct AccountRow {
     account_id: [u8; 16],
     format: u64,
@@ -829,6 +849,7 @@ impl Store {
             },
             ak,
             signing,
+            0,
         )
     }
 
@@ -839,12 +860,15 @@ impl Store {
         mut row: AccountRow,
         ak: Key,
         signing: SigningKey,
+        account_clock: u64,
     ) -> Result<(Store, Unlocked)> {
         if path.exists() {
             return Err(Error(format!("{} already exists", path.display())));
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(TABLES)?;
+        let mut local = Local::new(1);
+        local.account_clock = account_clock;
         let unlocked = Unlocked {
             account_id: row.account_id,
             ak_generation: row.ak_generation,
@@ -858,7 +882,7 @@ impl Store {
                 &row.keyset,
             ),
             vaults: BTreeMap::new(),
-            local: Local::new(1),
+            local,
         };
         row.manifest = account_manifest(&unlocked);
         row.signature = sign_manifest(&unlocked.signing, &row.manifest).to_vec();
@@ -1131,6 +1155,93 @@ impl Store {
             })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// Re-wraps the Account Key under a new master password with a fresh salt
+    /// (§6.3 fast password change). Leaves the Secret Key, Account Key, vault
+    /// keys and items unchanged, updates the signed account manifest, and
+    /// verifies the committed row reads back and unwraps to the same Account Key.
+    pub fn change_password(
+        &mut self,
+        u: &mut Unlocked,
+        new_password: &str,
+        secret_key: &SecretKey,
+    ) -> Result<()> {
+        let row = self.account_row()?;
+        if account_row_hash(&row.wrapped_ak, &row.params, &row.salt, &row.keyset)
+            != u.account_row_hash
+            || row.account_id != u.account_id
+            || row.ak_generation != u.ak_generation
+        {
+            return Err(tampered("account row"));
+        }
+        row.params.check()?;
+        let new_salt: [u8; 16] = vp_crypto::random();
+        let new_auk = vp_crypto::account_unlock_key(
+            &vp_crypto::password_key(new_password, &new_salt, &row.params)?,
+            secret_key,
+            &u.account_id,
+        );
+        let new_wrapped_ak = vp_crypto::wrap(
+            &new_auk,
+            &ak_ad(&u.account_id, u.ak_generation, &row.params, &new_salt),
+            &u.ak,
+        );
+        let check = vp_crypto::unwrap(
+            &new_auk,
+            &ak_ad(&u.account_id, u.ak_generation, &row.params, &new_salt),
+            &new_wrapped_ak,
+        )
+        .map_err(|_| Error("Could not verify the new password wrapping".into()))?;
+        if check.expose() != u.ak.expose() {
+            return Err(Error("Could not verify the new password wrapping".into()));
+        }
+        let new_hash = account_row_hash(&new_wrapped_ak, &row.params, &new_salt, &row.keyset);
+        let new_clock = sync::clock().max(u.local.account_clock.saturating_add(1));
+        let checkpoint = u.checkpoint();
+        let result = (|| {
+            let tx = self.conn.transaction()?;
+            tx.execute(
+                "UPDATE account SET salt = ?1, wrapped_ak = ?2",
+                params![&new_salt[..], new_wrapped_ak],
+            )?;
+            u.account_row_hash = new_hash;
+            u.local.account_clock = new_clock;
+            commit(&self.sequence_file, u, &[], tx)
+        })();
+        if let Err(e) = result {
+            u.restore(checkpoint);
+            return Err(e);
+        }
+        // Invariant 3: read back from SQLite and verify the new wrapping unwraps AK.
+        let unverified = || {
+            Error(
+                "The password change is unverified: the vault read back differently. Check it before retrying".into(),
+            )
+        };
+        let back = self.account_row().map_err(|_| unverified())?;
+        if back.salt != new_salt
+            || back.wrapped_ak != new_wrapped_ak
+            || account_row_hash(&back.wrapped_ak, &back.params, &back.salt, &back.keyset)
+                != u.account_row_hash
+        {
+            return Err(unverified());
+        }
+        let unwrapped = vp_crypto::unwrap(
+            &new_auk,
+            &ak_ad(
+                &back.account_id,
+                back.ak_generation,
+                &back.params,
+                &back.salt,
+            ),
+            &back.wrapped_ak,
+        )
+        .map_err(|_| unverified())?;
+        if unwrapped.expose() != u.ak.expose() {
+            return Err(unverified());
+        }
+        Ok(())
     }
 
     /// Creates a vault with a fresh key (§7.1). `attrs` is its encrypted name and settings.

@@ -55,9 +55,9 @@ impl PasteView {
         cx: &mut Context<Self>,
     ) -> Self {
         let placeholder = match prompt.paste.as_ref().map(|p| &p.mode) {
-            Some(PasteMode::Unlock { .. }) | Some(PasteMode::NewPassword { .. }) => {
-                "Master password".to_string()
-            }
+            Some(PasteMode::Unlock { .. })
+            | Some(PasteMode::NewPassword { .. })
+            | Some(PasteMode::ChangePassword { .. }) => "Master password".to_string(),
             Some(PasteMode::SecretKey) => "Secret Key (VP1-…)".to_string(),
             Some(PasteMode::BucketKey { secret: false }) => "Access key ID".to_string(),
             Some(PasteMode::BucketKey { secret: true }) => "Secret access key".to_string(),
@@ -360,6 +360,7 @@ impl Render for PasteView {
             } => "Confirm it's you".to_string(),
             PasteMode::Unlock { .. } => "Unlock VisiPass".to_string(),
             PasteMode::NewPassword { .. } => "Create your VisiPass vault".to_string(),
+            PasteMode::ChangePassword { .. } => "Change your master password".to_string(),
             PasteMode::ShowKey { .. } => "Your Secret Key".to_string(),
             PasteMode::SecretKey => "Open your vault on this device".to_string(),
             PasteMode::BucketKey { .. } => "Connect your sync bucket".to_string(),
@@ -562,6 +563,7 @@ impl Render for PasteView {
                         .child(match &mode {
                             PasteMode::Secret => "VisiPass · new secret requested",
                             PasteMode::Unlock { .. } => "VisiPass · locked",
+                            PasteMode::ChangePassword { .. } => "VisiPass · change password",
                             _ => "VisiPass · new vault",
                         }),
                 )
