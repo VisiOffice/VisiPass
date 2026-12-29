@@ -108,6 +108,7 @@ pub async fn watch<V: Lockable + Clone>(vault: V) {
 
 /// Snapshot of a desktop session's screen-lock and input-idle state, used by
 /// the macOS watcher (and unit-tested on every platform).
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SessionSample {
     /// Whether a GUI login session exists (false on a headless SSH-only host).
@@ -121,12 +122,14 @@ struct SessionSample {
 /// Applies polled session snapshots to a [`Lockable`] vault, mirroring
 /// Wayland's `ext-idle-notify` transition model (report idle once past `probe`,
 /// and resume on input) so remote unlocks while idle are not clobbered.
+#[cfg(any(target_os = "macos", test))]
 struct PollTracker {
     probe: Duration,
     watched: bool,
     idle: bool,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl PollTracker {
     fn new(probe: Duration) -> Self {
         Self {
