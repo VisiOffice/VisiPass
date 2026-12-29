@@ -54,6 +54,7 @@ vp find openai stripe                     # vp:// references, never values
 vp run --env "OPENAI_API_KEY=vp://Personal/OpenAI API Key/credential" -- bun dev
 vp env run .env.tpl -- cargo test         # one approval for every reference in the file
 vp create api-credential --title "OpenAI API Key" --vault Personal --clipboard
+vp generate --raw | vp create api-credential --title "Webhook Secret" --vault Dev --stdin
 vp request --title "Stripe Live Key" --vault Work   # you paste it; the agent gets a reference
 vp env import .env --vault Dev            # move plaintext secrets into the vault, rewrite to refs
 vp app                                    # the desktop app; vp quick for Quick Access
