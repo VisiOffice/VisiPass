@@ -1371,3 +1371,101 @@ async fn changing_the_master_password_checks_the_current_one_and_keeps_items() {
         .unwrap();
     assert_eq!(value[0].expose(), SENTINEL);
 }
+
+
+#[tokio::test]
+async fn export_checks_the_password_and_honors_archived_and_passkey_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = created(&dir).await;
+    // Add a second item (archived) and a passkey on the active item.
+    let second = login(
+        "o2kmam7av67ewmcgxllw2t7ddb",
+        "Old Login",
+        &private(),
+        "old-pass",
+    );
+    backend.import(&private(), vec![second]).await.unwrap();
+    backend
+        .archive("o2kmam7av67ewmcgxllw2t7ddb", "Private")
+        .await
+        .unwrap();
+    let pk = vp_core::passkey::Key::generate().unwrap();
+    let imported_pk = vp_core::passkey::Imported {
+        info: vp_core::model::PasskeyInfo {
+            credential_id: "cred-export-1".into(),
+            rp_id: "example.com".into(),
+            user_name: "robert".into(),
+            created_at: None,
+        },
+        user_handle: "dXNlcg".into(),
+        user_display_name: "Robert".into(),
+        key: Secret::new(pk.export().to_string()),
+    };
+    assert_eq!(
+        backend
+            .add_imported_passkeys(
+                &private().id,
+                "o2kmam7av67ewmcgxllw2t7dda",
+                vec![imported_pk]
+            )
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Wrong password is refused.
+    assert!(
+        backend
+            .export(
+                Secret::new("wrong-password".into()),
+                vp_core::export::Options::default(),
+            )
+            .await
+            .is_err()
+    );
+
+    // Default JSON export omits archived items and passkey private keys.
+    let bundle = backend
+        .export(
+            Secret::new(PASSWORD.into()),
+            vp_core::export::Options::default(),
+        )
+        .await
+        .unwrap();
+    let summary = bundle.summary(vp_core::export::Format::Json);
+    assert_eq!(summary.vaults, 1);
+    assert_eq!(summary.items, 1);
+    assert_eq!(summary.archived, 0);
+    assert_eq!(summary.archived_skipped, 1);
+    assert_eq!(summary.passkeys_included, 0);
+    assert_eq!(summary.passkeys_excluded, 1);
+    let json_bytes = bundle.render(vp_core::export::Format::Json).unwrap();
+    let json_text = std::str::from_utf8(&json_bytes).unwrap();
+    assert!(json_text.contains(SENTINEL));
+    assert!(!json_text.contains("old-pass"));
+    assert!(!json_text.contains(&*pk.export()));
+
+    // Opt-in flags include archived items and passkey private keys.
+    let full = backend
+        .export(
+            Secret::new(PASSWORD.into()),
+            vp_core::export::Options {
+                vault: Some("Private".into()),
+                format: vp_core::export::Format::Json,
+                include_archived: true,
+                include_passkeys: true,
+            },
+        )
+        .await
+        .unwrap();
+    let full_summary = full.summary(vp_core::export::Format::Json);
+    assert_eq!(full_summary.items, 2);
+    assert_eq!(full_summary.archived, 1);
+    assert_eq!(full_summary.archived_skipped, 0);
+    assert_eq!(full_summary.passkeys_included, 1);
+    assert_eq!(full_summary.passkeys_excluded, 0);
+    let full_bytes = full.render(vp_core::export::Format::Json).unwrap();
+    let full_text = std::str::from_utf8(&full_bytes).unwrap();
+    assert!(full_text.contains("old-pass"));
+    assert!(full_text.contains(&*pk.export()));
+}

@@ -130,6 +130,15 @@ pub trait Backend: Send + Sync + 'static {
         async { Err(Failure::new(NO_NATIVE)) }
     }
 
+    /// Checks the master password afresh and exports the native vault's items.
+    fn native_export(
+        &self,
+        _password: Secret,
+        _options: crate::export::Options,
+    ) -> impl Future<Output = Result<crate::export::Bundle, Failure>> + Send {
+        async { Err(Failure::new(NO_NATIVE)) }
+    }
+
     /// Changes when the vault locks by itself. `password` is the master
     /// password, needed when the vault is locked or the change keeps it open longer.
     fn native_set_auto_lock(

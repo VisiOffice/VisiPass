@@ -355,6 +355,24 @@ enum Commands {
     /// Copy items into your VisiPass vault from another password manager
     #[command(subcommand)]
     Import(ImportCommands),
+    /// Export your VisiPass vault to an unencrypted private file (mode 0600).
+    /// Asks for the master password in the VisiPass window; agents cannot
+    Export {
+        /// Destination file (must not already exist)
+        file: PathBuf,
+        /// Output format: json (lossless) or csv (logins/notes for other managers)
+        #[arg(long, default_value = "json", value_parser = ["json", "csv"])]
+        format: String,
+        /// Export only this vault (name or ID)
+        #[arg(long)]
+        vault: Option<String>,
+        /// Also include archived items
+        #[arg(long)]
+        include_archived: bool,
+        /// With --format json: also export passkeys' private keys
+        #[arg(long)]
+        include_passkeys: bool,
+    },
     /// Keep your vault in step across devices through your own synced folder or bucket
     Sync {
         #[command(subcommand)]
@@ -1069,6 +1087,27 @@ fn execute(command: Commands) -> Result<i32, Failure> {
                 .map_err(|_| Failure::new(format!("{} is not a usable path", file.display())))?;
             print(&client::call(Request::ImportProton {
                 path: path.to_string_lossy().into_owned(),
+            })?)
+        }
+        Commands::Export {
+            file,
+            format,
+            vault,
+            include_archived,
+            include_passkeys,
+        } => {
+            let path = std::path::absolute(&file)
+                .map_err(|_| Failure::new(format!("{} is not a usable path", file.display())))?;
+            let format = match format.as_str() {
+                "csv" => vp_core::export::Format::Csv,
+                _ => vp_core::export::Format::Json,
+            };
+            print(&client::call(Request::Export {
+                path: path.to_string_lossy().into_owned(),
+                format,
+                vault,
+                include_archived,
+                include_passkeys,
             })?)
         }
         Commands::Sync { command } => {

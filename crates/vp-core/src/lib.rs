@@ -9,6 +9,7 @@ pub mod backend;
 pub mod bucket;
 pub mod dedupe;
 pub mod env;
+pub mod export;
 pub mod find;
 pub mod generate;
 pub mod ipc;
