@@ -753,6 +753,7 @@ fn app_only_requests_are_refused_on_the_public_socket() {
     let world = World::new(&[]);
     for request in [
         serde_json::json!({"type": "item", "id": "o".repeat(26), "vault": "Dev"}),
+        serde_json::json!({"type": "history", "id": "o".repeat(26), "vault": "Dev"}),
         serde_json::json!({"type": "items"}),
         serde_json::json!({"type": "vaults"}),
         serde_json::json!({"type": "archive", "id": "o".repeat(26), "vault": "Dev"}),

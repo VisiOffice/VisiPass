@@ -1,7 +1,7 @@
 use crate::Failure;
 use crate::model::{
-    Destination, Item, ItemDetail, ItemSummary, Listed, PasswordOutcome, PasswordRequest, Receipt,
-    Scope, VaultRef,
+    Destination, HistoryEntry, Item, ItemDetail, ItemSummary, Listed, PasswordOutcome,
+    PasswordRequest, Receipt, Scope, VaultRef,
 };
 use crate::refs::SecretRef;
 use crate::secret::Secret;
@@ -71,6 +71,13 @@ pub trait Backend: Send + Sync + 'static {
 
     /// One item with its values. Human surfaces only.
     fn item(&self, id: &str, vault: &str) -> impl Future<Output = Result<Item, Failure>> + Send;
+
+    /// Current and earlier revisions of one item, newest first. Human surfaces only.
+    fn history(
+        &self,
+        id: &str,
+        vault: &str,
+    ) -> impl Future<Output = Result<Vec<HistoryEntry>, Failure>> + Send;
 
     /// Creates (empty `id`) or updates an item, then reads it back and compares.
     fn save_item(&self, item: &Item) -> impl Future<Output = Result<Item, Failure>> + Send;

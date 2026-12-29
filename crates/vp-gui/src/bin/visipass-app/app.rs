@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vp_core::dedupe::Group;
 use vp_core::ipc::{ItemKey, Merge, Request};
-use vp_core::model::{Item, ItemSummary, Scope, VaultRef, kind};
+use vp_core::model::{HistoryEntry, Item, ItemSummary, Scope, VaultRef, kind};
 use vp_core::secret::Secret;
 use vp_core::totp::Totp;
 use vp_gui::assets::{Icon, icon};
@@ -81,6 +81,10 @@ pub struct VisiPassApp {
     open_generation: u64,
     selected: Option<String>,
     detail: Option<Item>,
+    /// Loaded revision history for the open item when the History view is open.
+    history: Option<Vec<HistoryEntry>>,
+    /// Revisions whose concealed fields are currently shown, until.
+    history_revealed: HashMap<String, Instant>,
     editor: Option<Entity<ItemEditor>>,
     revealed: HashMap<String, Instant>,
     copied: Option<(Secret, Instant)>,
@@ -220,6 +224,8 @@ impl VisiPassApp {
             open_generation: 0,
             selected: None,
             detail: None,
+            history: None,
+            history_revealed: HashMap::new(),
             editor: None,
             revealed: HashMap::new(),
             copied: None,
@@ -840,6 +846,8 @@ impl VisiPassApp {
         if (self.filter == Filter::Archive) != (filter == Filter::Archive) {
             self.selected = None;
             self.detail = None;
+            self.history = None;
+            self.history_revealed.clear();
             self.editor = None;
             self.confirm_archive = false;
             self.context = None;
@@ -862,6 +870,8 @@ impl VisiPassApp {
     fn open(&mut self, summary: ItemSummary, cx: &mut Context<Self>) {
         self.selected = Some(summary.id.clone());
         self.editor = None;
+        self.history = None;
+        self.history_revealed.clear();
         self.revealed.clear();
         self.confirm_archive = false;
         self.detail = None;
@@ -889,6 +899,8 @@ impl VisiPassApp {
     fn tick(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         self.revealed.retain(|_, until| *until > now);
+        self.history_revealed.retain(|_, until| *until > now);
+        self.conflicts_revealed.retain(|_, until| *until > now);
         if self.toast.as_ref().is_some_and(|(_, until)| *until <= now) {
             self.toast = None;
         }
@@ -959,8 +971,42 @@ impl VisiPassApp {
             EditorEvent::Save(item) => this.save((**item).clone(), cx),
         })
         .detach();
+        self.history = None;
+        self.history_revealed.clear();
         self.editor = Some(editor);
         cx.notify();
+    }
+
+    fn load_history(&mut self, id: String, vault: String, cx: &mut Context<Self>) {
+        self.history_revealed.clear();
+        let wanted = id.clone();
+        self.request(Request::History { id, vault }, cx, move |this, value, _| {
+            if this.selected.as_deref() == Some(wanted.as_str()) {
+                match serde_json::from_value::<Vec<HistoryEntry>>(value["versions"].clone()) {
+                    Ok(versions) => this.history = Some(versions),
+                    Err(_) => {
+                        this.error =
+                            Some("visipassd sent item history the app could not read".into())
+                    }
+                }
+            }
+        });
+    }
+
+    fn restore_version(&mut self, item: Item, cx: &mut Context<Self>) {
+        self.request(Request::SaveItem { item }, cx, |this, value, cx| {
+            if let Ok(saved) = serde_json::from_value::<Item>(value) {
+                this.selected = Some(saved.id.clone());
+                this.detail = Some(saved);
+                this.history = None;
+                this.history_revealed.clear();
+                this.toast = Some((
+                    "Restored previous version (current version kept in history).".into(),
+                    Instant::now() + Duration::from_secs(5),
+                ));
+                this.reload(cx);
+            }
+        });
     }
 
     fn save(&mut self, item: Item, cx: &mut Context<Self>) {
@@ -999,6 +1045,8 @@ impl VisiPassApp {
             |this, _, cx| {
                 this.detail = None;
                 this.selected = None;
+                this.history = None;
+                this.history_revealed.clear();
                 this.confirm_archive = false;
                 this.context = None;
                 this.toast = Some((
@@ -1014,6 +1062,8 @@ impl VisiPassApp {
         self.request(Request::Restore { id, vault }, cx, |this, _, cx| {
             this.detail = None;
             this.selected = None;
+            this.history = None;
+            this.history_revealed.clear();
             this.confirm_archive = false;
             this.context = None;
             this.toast = Some((
@@ -2374,9 +2424,16 @@ impl VisiPassApp {
         }
 
         let archived = self.detail_archived();
+        if let Some(versions) = &self.history {
+            return self
+                .render_history(&item, versions, archived, cx)
+                .into_any_element();
+        }
         let edit_item = item.clone();
         let restore_id = item.id.clone();
         let restore_vault = item.vault.id.clone();
+        let history_id = item.id.clone();
+        let history_vault = item.vault.id.clone();
         let subtitle = if archived {
             format!(
                 "{} · {} · Archived",
@@ -2450,7 +2507,10 @@ impl VisiPassApp {
                     cx,
                     |this, _, cx| this.archive(cx),
                 ))
-            });
+            })
+            .child(self.button("history", "History", cx, move |this, _, cx| {
+                this.load_history(history_id.clone(), history_vault.clone(), cx)
+            }));
 
         div()
             .id("detail")
@@ -2477,6 +2537,247 @@ impl VisiPassApp {
                 )
             })
             .into_any_element()
+    }
+
+    fn render_history(
+        &self,
+        current: &Item,
+        versions: &[HistoryEntry],
+        archived: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme.clone();
+        let header =
+            div()
+                .min_w(px(0.))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(12.))
+                .child(div().flex().text_color(t.accent).child(
+                    icon(category_icon(&current.category), t.size(2.0)).text_color(t.accent),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(160.))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(t.size(1.333)))
+                                .font_weight(FontWeight::BOLD)
+                                .child(format!("{} · History", current.title)),
+                        )
+                        .child(div().text_color(t.muted).child(format!(
+                            "{} saved version{}",
+                            versions.len(),
+                            if versions.len() == 1 { "" } else { "s" }
+                        ))),
+                )
+                .child(self.button("history-back", "Back", cx, |this, _, cx| {
+                    this.history = None;
+                    this.history_revealed.clear();
+                    cx.notify();
+                }));
+
+        let mut list = div().min_w(px(0.)).flex().flex_col().gap(px(12.));
+        for (i, entry) in versions.iter().enumerate() {
+            let rev = entry.revision.clone();
+            let revealed = self
+                .history_revealed
+                .get(&rev)
+                .is_some_and(|until| Instant::now() < *until);
+            let has_concealed = entry.item.fields.iter().any(|f| {
+                (f.concealed() || f.kind == "OTP")
+                    && f.value.as_ref().is_some_and(|v| !v.expose().is_empty())
+            });
+            let stamp = entry
+                .item
+                .updated_at
+                .as_deref()
+                .or(entry.item.created_at.as_deref())
+                .map(|at| at.replace('T', " ").trim_end_matches('Z').to_string())
+                .unwrap_or_else(|| "Earlier version".into());
+            let toggle_rev = rev.clone();
+            let restore_item = entry.item.clone();
+            let mut card = div()
+                .min_w(px(0.))
+                .p(px(14.))
+                .rounded(px(t.radius))
+                .bg(t.well)
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(120.))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().font_weight(FontWeight::BOLD).child(stamp))
+                                .when(entry.current, |d| {
+                                    d.child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(t.radius))
+                                            .bg(alpha(t.accent, 0.16))
+                                            .text_size(px(t.size(0.833)))
+                                            .text_color(t.accent)
+                                            .child("Current"),
+                                    )
+                                }),
+                        )
+                        .when(has_concealed, |d| {
+                            d.child(self.button(
+                                format!("hist-reveal-{i}"),
+                                if revealed { "Hide" } else { "Reveal" },
+                                cx,
+                                move |this, _, cx| {
+                                    if this.history_revealed.remove(&toggle_rev).is_none() {
+                                        this.history_revealed.insert(
+                                            toggle_rev.clone(),
+                                            Instant::now() + REVEAL_FOR,
+                                        );
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                        })
+                        .when(!entry.current && !archived, |d| {
+                            d.child(self.button(
+                                format!("hist-restore-{i}"),
+                                "Restore",
+                                cx,
+                                move |this, _, cx| this.restore_version(restore_item.clone(), cx),
+                            ))
+                        }),
+                );
+
+            if entry.item.title != current.title {
+                card = card.child(
+                    div()
+                        .text_size(px(t.size(0.917)))
+                        .text_color(t.muted)
+                        .child(format!("Title: {}", entry.item.title)),
+                );
+            }
+            for (fi, field) in entry
+                .item
+                .fields
+                .iter()
+                .filter(|f| f.value.as_ref().is_some_and(|v| !v.expose().is_empty()))
+                .enumerate()
+            {
+                let value = field
+                    .value
+                    .clone()
+                    .unwrap_or_else(|| Secret::new(String::new()));
+                let label = field.display_label();
+                let secret = field.concealed() || field.kind == "OTP";
+                let shown = if secret && !revealed {
+                    "••••••••••••".into()
+                } else {
+                    value.expose().to_string()
+                };
+                let copy_label = label.clone();
+                let copy_value = value.clone();
+                let multiline = field.purpose.as_deref() == Some("NOTES");
+                card = card.child(
+                    div()
+                        .min_w(px(0.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .w(px(120.))
+                                .flex_none()
+                                .text_size(px(t.size(0.917)))
+                                .text_color(t.muted)
+                                .truncate()
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_color(t.foreground)
+                                .when(secret, |d| {
+                                    d.font_family(SharedString::from(t.mono_family.clone()))
+                                })
+                                .when(!multiline, |d| d.truncate())
+                                .child(shown),
+                        )
+                        .child(self.button(
+                            format!("hist-copy-{i}-{fi}"),
+                            "Copy",
+                            cx,
+                            move |this, _, cx| {
+                                this.copy(&copy_label, copy_value.expose(), secret, cx)
+                            },
+                        )),
+                );
+            }
+            if !entry.item.urls.is_empty() {
+                let urls = entry
+                    .item
+                    .urls
+                    .iter()
+                    .map(|u| u.href.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                card = card.child(
+                    div()
+                        .min_w(px(0.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .w(px(120.))
+                                .flex_none()
+                                .text_size(px(t.size(0.917)))
+                                .text_color(t.muted)
+                                .child("websites"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_color(t.accent)
+                                .truncate()
+                                .child(urls),
+                        ),
+                );
+            }
+            list = list.child(card);
+        }
+
+        div()
+            .id("detail")
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .overflow_y_scroll()
+            .p(px(24.))
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            .child(header)
+            .child(div().h(px(1.)).bg(alpha(t.foreground, 0.08)))
+            .child(div().text_color(t.muted).child(
+                "Every saved version of this item, newest first. Restoring saves a new version and keeps the current one in history.",
+            ))
+            .child(list)
     }
 
     fn render_duplicates(&self, cx: &mut Context<Self>) -> impl IntoElement {

@@ -474,6 +474,14 @@ impl Backend for OpBackend {
         self.get_item(id, vault).await
     }
 
+    async fn history(
+        &self,
+        _id: &str,
+        _vault: &str,
+    ) -> Result<Vec<vp_core::model::HistoryEntry>, Failure> {
+        Err(Failure::new("View item history in 1Password"))
+    }
+
     async fn save_item(
         &self,
         item: &vp_core::model::Item,

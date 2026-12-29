@@ -1318,3 +1318,61 @@ async fn renaming_back_and_forth_keeps_each_old_name_once() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn item_history_lists_all_revisions_newest_first_and_restores_non_destructively() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = created(&dir).await;
+    let vault = private();
+    let first = backend
+        .save_item(&login("", "History Item", &vault, "first-secret"))
+        .await
+        .unwrap();
+    let mut second_item = first.clone();
+    second_item.title = "History Item v2".into();
+    for f in &mut second_item.fields {
+        if f.purpose.as_deref() == Some("PASSWORD") {
+            f.value = Some(Secret::new("second-secret".into()));
+        }
+    }
+    let second = backend.save_item(&second_item).await.unwrap();
+    let mut third_item = second.clone();
+    third_item.title = "History Item v3".into();
+    for f in &mut third_item.fields {
+        if f.purpose.as_deref() == Some("PASSWORD") {
+            f.value = Some(Secret::new("third-secret".into()));
+        }
+    }
+    backend.save_item(&third_item).await.unwrap();
+
+    let versions = backend.history(&first.id, &vault.id).await.unwrap();
+    assert_eq!(versions.len(), 3);
+    assert!(versions[0].current);
+    assert!(!versions[1].current);
+    assert!(!versions[2].current);
+    let pw = |entry: &vp_core::model::HistoryEntry| -> String {
+        entry
+            .item
+            .fields
+            .iter()
+            .find(|f| f.purpose.as_deref() == Some("PASSWORD"))
+            .and_then(|f| f.value.as_ref())
+            .map(|v| v.expose().to_string())
+            .unwrap()
+    };
+    assert_eq!(versions[0].item.title, "History Item v3");
+    assert_eq!(pw(&versions[0]), "third-secret");
+    assert_eq!(versions[1].item.title, "History Item v2");
+    assert_eq!(pw(&versions[1]), "second-secret");
+    assert_eq!(versions[2].item.title, "History Item");
+    assert_eq!(pw(&versions[2]), "first-secret");
+
+    // Restoring an older version saves a new revision and keeps all earlier ones.
+    let restored = backend.save_item(&versions[2].item).await.unwrap();
+    assert_eq!(restored.title, "History Item");
+    let after = backend.history(&first.id, &vault.id).await.unwrap();
+    assert_eq!(after.len(), 4);
+    assert!(after[0].current);
+    assert_eq!(pw(&after[0]), "first-secret");
+    assert_eq!(pw(&after[1]), "third-secret");
+}

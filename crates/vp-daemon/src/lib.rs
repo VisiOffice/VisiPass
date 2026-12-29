@@ -2055,6 +2055,9 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                 Ok(json!({ "items": items }))
             }
             Request::Item { id, vault } => Ok(to_json(&self.backend.item(&id, &vault).await?)),
+            Request::History { id, vault } => Ok(json!({
+                "versions": self.backend.history(&id, &vault).await?
+            })),
             Request::SaveItem { item } => Ok(to_json(&self.backend.save_item(&item).await?)),
             Request::Archive { id, vault } => {
                 self.backend.archive(&id, &vault).await?;

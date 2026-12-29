@@ -249,6 +249,15 @@ pub struct Receipt {
     pub verified: bool,
 }
 
+/// One recorded revision of an item, for the app's history view. Human surfaces only.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub revision: String,
+    #[serde(default)]
+    pub current: bool,
+    pub item: Item,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PasswordRequest {
     pub item: String,

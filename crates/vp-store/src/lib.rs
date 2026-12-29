@@ -431,6 +431,23 @@ impl Unlocked {
             .unwrap_or_default()
     }
 
+    /// Every stored revision of an item (current heads and earlier history).
+    pub fn revisions(&self, vault_id: &str, item_id: &str) -> Vec<RevisionInfo> {
+        self.vaults
+            .get(vault_id)
+            .map(|v| {
+                of_item(&v.revisions, item_id)
+                    .map(|(rev, s)| RevisionInfo {
+                        rev: *rev,
+                        parents: s.parents.clone(),
+                        head: s.head,
+                        has_overview: s.overview.is_some(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn vault(&self, vault_id: &str) -> Result<&VaultState> {
         self.vaults
             .get(vault_id)
@@ -771,6 +788,16 @@ pub struct Overview {
     pub item_id: String,
     pub rev: Rev,
     pub plaintext: Zeroizing<Vec<u8>>,
+}
+
+/// Metadata for one stored revision of an item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevisionInfo {
+    pub rev: Rev,
+    pub parents: Vec<Rev>,
+    pub head: bool,
+    /// False only for history migrated from schema 1, which kept details alone.
+    pub has_overview: bool,
 }
 
 /// One item write for [`Store::put_items`].

@@ -9,8 +9,8 @@ use vp_core::backend::{Backend, EmergencyKit, NativeStatus, SyncOp};
 use vp_core::bucket::SyncPlace;
 use vp_core::ipc::{PasteMode, PasteSpec};
 use vp_core::model::{
-    Destination, Item, ItemDetail, ItemSummary, Listed, PasswordOutcome, PasswordRequest, Receipt,
-    Scope, VaultRef,
+    Destination, HistoryEntry, Item, ItemDetail, ItemSummary, Listed, PasswordOutcome,
+    PasswordRequest, Receipt, Scope, VaultRef,
 };
 use vp_core::passkey;
 use vp_core::refs::SecretRef;
@@ -122,6 +122,10 @@ impl<U: Unlock> Backend for Routed<U> {
 
     async fn item(&self, id: &str, vault: &str) -> Result<Item, Failure> {
         route!(self, item(id, vault))
+    }
+
+    async fn history(&self, id: &str, vault: &str) -> Result<Vec<HistoryEntry>, Failure> {
+        route!(self, history(id, vault))
     }
 
     async fn save_item(&self, item: &Item) -> Result<Item, Failure> {

@@ -396,6 +396,11 @@ pub enum Request {
         id: String,
         vault: String,
     },
+    /// Current and earlier revisions of one item, newest first.
+    History {
+        id: String,
+        vault: String,
+    },
     /// Creates (empty `id`) or updates an item, then reads it back and compares.
     SaveItem {
         item: crate::model::Item,
@@ -702,6 +707,7 @@ impl Request {
             Request::Vaults { .. }
                 | Request::Items { .. }
                 | Request::Item { .. }
+                | Request::History { .. }
                 | Request::SaveItem { .. }
                 | Request::Archive { .. }
                 | Request::Archived { .. }
@@ -730,6 +736,7 @@ impl Request {
             Request::Vaults { .. } => "vaults",
             Request::Items { .. } => "items",
             Request::Item { .. } => "item",
+            Request::History { .. } => "history",
             Request::SaveItem { .. } => "save-item",
             Request::Archive { .. } => "archive",
             Request::Archived { .. } => "archived",

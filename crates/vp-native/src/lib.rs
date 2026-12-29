@@ -15,9 +15,9 @@ use vp_core::Failure;
 use vp_core::backend::Backend;
 use vp_core::bucket::{BucketConfig, BucketKeys};
 use vp_core::model::{
-    Destination, Field, FieldMeta, Item, ItemDetail, ItemSummary, Listed, PasskeyInfo,
-    PasswordOutcome, PasswordRequest, Receipt, Scope, SectionMeta, SectionRef, Url, UrlEntry,
-    VaultRef,
+    Destination, Field, FieldMeta, HistoryEntry, Item, ItemDetail, ItemSummary, Listed,
+    PasskeyInfo, PasswordOutcome, PasswordRequest, Receipt, Scope, SectionMeta, SectionRef, Url,
+    UrlEntry, VaultRef,
 };
 use vp_core::passkey;
 use vp_core::refs::SecretRef;
@@ -2164,6 +2164,55 @@ impl<U: Unlock> Backend for NativeBackend<U> {
         .await
     }
 
+    async fn history(&self, id: &str, vault: &str) -> Result<Vec<HistoryEntry>, Failure> {
+        let (id, vault) = (id.to_string(), vault.to_string());
+        self.with(move |store, opened| {
+            let vault = opened.vault(&vault)?.clone();
+            let entry = opened.entry(&vault.id, &id)?;
+            let item_id = entry.item_id.clone();
+            let fallback_overview = entry.overview.clone();
+            let revisions = opened.unlocked.revisions(&vault.id, &item_id);
+            let parents: std::collections::HashMap<Rev, &[Rev]> = revisions
+                .iter()
+                .map(|r| (r.rev, r.parents.as_slice()))
+                .collect();
+            let mut memo = std::collections::HashMap::new();
+            let mut entries = Vec::with_capacity(revisions.len());
+            for info in &revisions {
+                let overview: Overview = if info.has_overview {
+                    decode(
+                        &store
+                            .overview(&opened.unlocked, &vault.id, &item_id, &info.rev)
+                            .map_err(failure)?,
+                    )?
+                } else {
+                    let mut o = fallback_overview.clone();
+                    o.updated_at = None;
+                    o
+                };
+                let d = details_at(store, opened, &vault.id, &item_id, &info.rev)?;
+                let item = assemble(&vault, &item_id, &overview, d);
+                let depth = rev_depth(info.rev, &parents, &mut memo);
+                let stamp = overview
+                    .updated_at
+                    .clone()
+                    .or_else(|| overview.created_at.clone())
+                    .unwrap_or_default();
+                entries.push((
+                    (info.head, depth, stamp, info.rev.n, info.rev.device),
+                    HistoryEntry {
+                        revision: info.rev.to_string(),
+                        current: info.head,
+                        item,
+                    },
+                ));
+            }
+            entries.sort_by(|a, b| b.0.cmp(&a.0));
+            Ok(entries.into_iter().map(|(_, e)| e).collect())
+        })
+        .await
+    }
+
     async fn save_item(&self, item: &Item) -> Result<Item, Failure> {
         let item = item.clone();
         self.with(move |store, opened| {
@@ -2325,6 +2374,31 @@ impl<U: Unlock> NativeBackend<U> {
         })
         .await
     }
+}
+
+/// Longest path from a root revision to `rev`, so history stays newest-first
+/// even when several edits share the same second.
+fn rev_depth(
+    rev: Rev,
+    parents: &std::collections::HashMap<Rev, &[Rev]>,
+    memo: &mut std::collections::HashMap<Rev, usize>,
+) -> usize {
+    if let Some(&depth) = memo.get(&rev) {
+        return depth;
+    }
+    memo.insert(rev, 0);
+    let depth = parents
+        .get(&rev)
+        .map(|ps| {
+            ps.iter()
+                .filter(|p| parents.contains_key(p))
+                .map(|p| 1 + rev_depth(*p, parents, memo))
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    memo.insert(rev, depth);
+    depth
 }
 
 // ---- Passkeys -------------------------------------------------------------------
