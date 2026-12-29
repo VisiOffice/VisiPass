@@ -114,7 +114,8 @@ impl Approver for Scripted {
         Ok(state.0.pop_front().unwrap_or(Decision::Deny))
     }
     // Pastes NEW_KEY when the next scripted decision allows, nothing when it denies.
-    async fn paste(&self, _prompt: &Prompt) -> Result<Option<vp_core::secret::Secret>, Failure> {
+    async fn paste(&self, prompt: &Prompt) -> Result<Option<vp_core::secret::Secret>, Failure> {
+        self.3.lock().unwrap().push(prompt.clone());
         let mut state = self.0.lock().unwrap();
         state.1 += 1;
         Ok(match state.0.pop_front() {
@@ -163,6 +164,14 @@ fn as_agent(pid: u32) -> vp_daemon::procinfo::Requester {
     requester
 }
 
+fn as_detached(pid: u32) -> vp_daemon::procinfo::Requester {
+    let mut requester = vp_daemon::procinfo::identify(pid);
+    requester.agent = None;
+    requester.seated = false;
+    requester.origin = None;
+    requester
+}
+
 struct World {
     dir: tempfile::TempDir,
     approver: Scripted,
@@ -170,35 +179,45 @@ struct World {
 
 impl World {
     fn new(decisions: &[Decision]) -> Self {
-        Self::start(decisions, false, false, false)
+        Self::start_as(decisions, false, false, as_human)
     }
 
     /// With VisiPass's own vault in front of the fake 1Password.
     fn native(decisions: &[Decision]) -> Self {
-        Self::start(decisions, true, false, false)
+        Self::start_as(decisions, true, false, as_human)
     }
 
     /// Where the test stands in for the browser that starts the extension's host.
     fn browser(decisions: &[Decision]) -> Self {
-        Self::start(decisions, false, true, false)
+        Self::start_as(decisions, false, true, as_human)
     }
 
     /// Both: VisiPass's own vault, and the browser.
     fn native_browser(decisions: &[Decision]) -> Self {
-        Self::start(decisions, true, true, false)
+        Self::start_as(decisions, true, true, as_human)
     }
 
     /// The fake 1Password, asked by a coding agent.
     fn agent(decisions: &[Decision]) -> Self {
-        Self::start(decisions, false, false, true)
+        Self::start_as(decisions, false, false, as_agent)
     }
 
     /// VisiPass's own vault, asked by a coding agent.
     fn native_agent(decisions: &[Decision]) -> Self {
-        Self::start(decisions, true, false, true)
+        Self::start_as(decisions, true, false, as_agent)
     }
 
-    fn start(decisions: &[Decision], native: bool, browser: bool, agent: bool) -> Self {
+    /// VisiPass's own vault, asked by a detached process (no terminal seat, no known agent).
+    fn native_detached(decisions: &[Decision]) -> Self {
+        Self::start_as(decisions, true, false, as_detached)
+    }
+
+    fn start_as(
+        decisions: &[Decision],
+        native: bool,
+        browser: bool,
+        identify: fn(u32) -> vp_daemon::procinfo::Requester,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let op = dir.path().join("op");
         let script = FAKE_OP
@@ -253,7 +272,7 @@ impl World {
                     let daemon = Arc::new(
                         Daemon::new(backend, daemon_approver, &state, socket)
                             .with_browser_host(if browser { |_| true } else { |_| false })
-                            .with_identify(if agent { as_agent } else { as_human })
+                            .with_identify(identify)
                             .with_phones(phones),
                     );
                     ready_tx.send(()).unwrap();
@@ -262,7 +281,7 @@ impl World {
                     let daemon = Arc::new(
                         Daemon::new(op, daemon_approver, &state, socket)
                             .with_browser_host(if browser { |_| true } else { |_| false })
-                            .with_identify(if agent { as_agent } else { as_human }),
+                            .with_identify(identify),
                     );
                     ready_tx.send(()).unwrap();
                     daemon.serve(listener).await;
@@ -2433,6 +2452,20 @@ fn change_password_is_human_only_and_never_leaks_either_password() {
     clean(&new_check);
     assert_eq!(json(&new_check)["opened"], true);
 
+    // The password windows name the requester rather than "VisiPass".
+    {
+        let prompts = world.approver.3.lock().unwrap();
+        let cp_prompts: Vec<_> = prompts
+            .iter()
+            .filter(|p| p.action == "change your master password")
+            .collect();
+        assert!(!cp_prompts.is_empty());
+        for p in cp_prompts {
+            assert_ne!(p.who, "VisiPass");
+            assert!(!p.who.is_empty());
+        }
+    }
+
     let log = std::fs::read_to_string(world.path("state/access.log")).unwrap_or_default();
     assert!(!log.contains(old_pw));
     assert!(!log.contains(new_pw));
@@ -2446,6 +2479,15 @@ fn change_password_is_human_only_and_never_leaks_either_password() {
     assert!(!refused.status.success());
     assert!(text(&refused.stderr).contains("Only the human"));
     assert_eq!(agent.approver.asked(), asked);
+
+    // Detached processes (no terminal seat, e.g. setsid/nohup) are refused too.
+    let detached = World::native_detached(&[Decision::Once, Decision::Once, Decision::Deny]);
+    clean(&detached.vp(&["init"], None));
+    let asked = detached.approver.asked();
+    let refused = detached.vp(&["change-password"], None);
+    assert!(!refused.status.success());
+    assert!(text(&refused.stderr).contains("Only the human"));
+    assert_eq!(detached.approver.asked(), asked);
 }
 
 #[test]
