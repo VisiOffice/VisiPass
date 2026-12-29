@@ -474,6 +474,20 @@ pub enum Request {
     /// Opens the printable Emergency Kit in the browser after the master password
     /// is entered in the VisiPass window. Nothing secret comes back to the caller.
     EmergencyKit,
+    /// Exports the native vault to a private (0600) file written directly by
+    /// visipassd after the master password is confirmed in the VisiPass window.
+    /// Refused to agents; never returns secret values over IPC.
+    Export {
+        path: String,
+        #[serde(default)]
+        format: crate::export::Format,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault: Option<String>,
+        #[serde(default)]
+        include_archived: bool,
+        #[serde(default)]
+        include_passkeys: bool,
+    },
     /// Turns quick unlock on (the master password is asked for in the VisiPass
     /// window) or off. `hours` is the window; none turns it off.
     QuickUnlock {
@@ -787,6 +801,7 @@ impl Request {
             Request::QuickUnlock { .. } => "vault-quick-unlock",
             Request::AutoLock { .. } => "vault-auto-lock",
             Request::EmergencyKit => "vault-emergency-kit",
+            Request::Export { .. } => "vault-export",
             Request::PhonePair { .. } => "phone-pair",
             Request::PhoneUnlock { .. } => "phone-unlock",
             Request::Unlock { .. } => "vault-unlock",

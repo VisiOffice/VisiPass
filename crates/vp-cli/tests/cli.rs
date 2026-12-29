@@ -3012,3 +3012,110 @@ fn an_agent_cannot_turn_on_phone_unlock_or_unlock_the_vault() {
         false
     );
 }
+
+#[test]
+fn export_is_human_only_writes_0600_and_never_leaks_secrets() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let world = World::native(&[
+        // init: password, confirmation, Secret Key window
+        Decision::Once,
+        Decision::Once,
+        Decision::Deny,
+        // export json: password
+        Decision::Once,
+        // export csv: password
+        Decision::Once,
+    ]);
+    clean(&world.vp(&["init"], None));
+    clean(&world.vp(&["import", "op"], None));
+
+    let json_out = world.path("backup.json");
+    let exported = world.vp(&["export", json_out.to_str().unwrap()], None);
+    clean(&exported);
+    let receipt = json(&exported);
+    assert_eq!(receipt["exported"], true);
+    assert_eq!(receipt["format"], "json");
+    assert!(receipt["items"].as_u64().unwrap() >= 2);
+    let mode = std::fs::metadata(&json_out).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let file_contents = std::fs::read_to_string(&json_out).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&file_contents).unwrap();
+    assert_eq!(parsed["format"], "visipass-export");
+    assert_eq!(parsed["version"], 1);
+    assert!(file_contents.contains(OPENAI));
+
+    // Refuses to overwrite an existing file before asking for the password.
+    let asked_before = world.approver.asked();
+    let overwrite = world.vp(&["export", json_out.to_str().unwrap()], None);
+    assert!(!overwrite.status.success());
+    assert!(text(&overwrite.stderr).contains("Refusing to overwrite"));
+    assert_eq!(world.approver.asked(), asked_before);
+
+    // CSV export works and refuses --include-passkeys.
+    let csv_out = world.path("backup.csv");
+    let bad_csv = world.vp(
+        &[
+            "export",
+            csv_out.to_str().unwrap(),
+            "--format",
+            "csv",
+            "--include-passkeys",
+        ],
+        None,
+    );
+    assert!(!bad_csv.status.success());
+    assert!(text(&bad_csv.stderr).contains("CSV cannot carry passkey"));
+
+    let exported_csv = world.vp(
+        &["export", csv_out.to_str().unwrap(), "--format", "csv"],
+        None,
+    );
+    clean(&exported_csv);
+    assert_eq!(json(&exported_csv)["format"], "csv");
+    let csv_mode = std::fs::metadata(&csv_out).unwrap().permissions().mode();
+    assert_eq!(csv_mode & 0o777, 0o600);
+    let csv_text = std::fs::read_to_string(&csv_out).unwrap();
+    assert!(
+        csv_text.starts_with("title,url,username,password,otpauth,notes,vault,category,tags\n")
+    );
+    assert!(csv_text.contains(OPENAI));
+
+    // The export password window names the requester rather than "VisiPass".
+    {
+        let prompts = world.approver.3.lock().unwrap();
+        let export_prompt = prompts
+            .iter()
+            .find(|p| p.action.starts_with("export "))
+            .expect("export prompt recorded");
+        assert_ne!(export_prompt.who, "VisiPass");
+        assert!(!export_prompt.who.is_empty());
+    }
+
+    // Access log records the export and never contains any secret.
+    let log = std::fs::read_to_string(world.path("state/access.log")).unwrap_or_default();
+    assert!(log.contains("\"request\":\"vault-export\""));
+    clean_text(&log);
+
+    // Agents are refused before any password prompt opens.
+    let agent = World::native_agent(&[Decision::Once, Decision::Once, Decision::Deny]);
+    clean(&agent.vp(&["init"], None));
+    let asked = agent.approver.asked();
+    let agent_out = agent.path("agent.json");
+    let refused = agent.vp(&["export", agent_out.to_str().unwrap()], None);
+    assert!(!refused.status.success());
+    assert!(text(&refused.stderr).contains("Only the human"));
+    assert_eq!(agent.approver.asked(), asked);
+    assert!(!agent_out.exists());
+
+    // Detached processes (no terminal seat, e.g. setsid/nohup) are refused too.
+    let detached = World::native_detached(&[Decision::Once, Decision::Once, Decision::Deny]);
+    clean(&detached.vp(&["init"], None));
+    let asked = detached.approver.asked();
+    let detached_out = detached.path("detached.json");
+    let refused = detached.vp(&["export", detached_out.to_str().unwrap()], None);
+    assert!(!refused.status.success());
+    assert!(text(&refused.stderr).contains("Only the human"));
+    assert_eq!(detached.approver.asked(), asked);
+    assert!(!detached_out.exists());
+}

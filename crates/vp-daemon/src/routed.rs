@@ -188,6 +188,17 @@ impl<U: Unlock> Backend for Routed<U> {
         })
     }
 
+    async fn native_export(
+        &self,
+        password: Secret,
+        options: vp_core::export::Options,
+    ) -> Result<vp_core::export::Bundle, Failure> {
+        if !self.native.exists() {
+            return Err(Failure::new("Export your vaults in 1Password"));
+        }
+        self.native.export(password, options).await
+    }
+
     async fn native_set_auto_lock(
         &self,
         auto_lock: vp_core::backend::AutoLock,

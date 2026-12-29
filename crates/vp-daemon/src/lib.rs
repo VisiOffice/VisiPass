@@ -429,6 +429,14 @@ fn assess(request: &Request, requester: &Requester) -> Assessment {
         | Request::Archive { id, .. }
         | Request::Restore { id, .. }
         | Request::SetFavorite { id, .. } => none(Some(id.clone())),
+        Request::Export { path, format, .. } => none(Some(format!(
+            "export ({}) to {}",
+            format.as_str(),
+            std::path::Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(path)
+        ))),
         Request::Archived { .. } => none(None),
         Request::RenameVault { vault, name } => {
             none(Some(format!("rename vault {vault} to {name}")))
@@ -1736,6 +1744,99 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
                     "where": "your browser, from a file in memory that is deleted in 10 minutes",
                     "next": "Print it or write the Secret Key down, and keep it apart from your master password",
                 }))
+            }
+            Request::Export {
+                path,
+                format,
+                vault,
+                include_archived,
+                include_passkeys,
+            } => {
+                if !self.backend.native_status().is_some_and(|s| s.exists) {
+                    return Err(Failure::new("Export your vaults in 1Password"));
+                }
+                if requester.agent.is_some() || !requester.seated {
+                    return Err(Failure::new(
+                        "Only the human can export the vault: run `vp export <file>` yourself in your own terminal",
+                    ));
+                }
+                if include_passkeys && format == vp_core::export::Format::Csv {
+                    return Err(Failure::new(
+                        "CSV cannot carry passkey private keys; use `--format json --include-passkeys`",
+                    ));
+                }
+                let target = std::path::PathBuf::from(&path);
+                check_export_target(&target)?;
+                let filename = target.file_name().and_then(|n| n.to_str()).unwrap_or(&path);
+                let scope_note = match vault.as_deref() {
+                    Some(v) => format!("vault \"{v}\""),
+                    None => "your vault".into(),
+                };
+                let passkey_note = if include_passkeys {
+                    ", including passkey private keys,"
+                } else {
+                    ""
+                };
+                let purpose = format!(
+                    "export {scope_note}{passkey_note} to \"{filename}\" (unencrypted {})",
+                    format.as_str().to_uppercase()
+                );
+                let _turn = self.approvals.lock().await;
+                let prompt = Prompt {
+                    who: who(requester),
+                    action: purpose.clone(),
+                    details: vec![("File".into(), path.clone())],
+                    secrets: vec![],
+                    purpose: None,
+                    timeout_secs: approval::TIMEOUT.as_secs(),
+                    every_time: false,
+                    paste: Some(vp_core::ipc::PasteSpec {
+                        field: None,
+                        mode: PasteMode::Unlock {
+                            retry: false,
+                            purpose: Some(purpose),
+                        },
+                        ..Default::default()
+                    }),
+                };
+                let password = self
+                    .approver
+                    .paste(&prompt)
+                    .await?
+                    .ok_or_else(|| Failure::new("Exporting the vault was cancelled"))?;
+                let bundle = self
+                    .backend
+                    .native_export(
+                        password,
+                        vp_core::export::Options {
+                            vault,
+                            format,
+                            include_archived,
+                            include_passkeys,
+                        },
+                    )
+                    .await?;
+                let summary = bundle.summary(format);
+                let bytes = bundle.render(format)?;
+                write_export_file(&target, &bytes)?;
+                let mut result = json!({
+                    "exported": true,
+                    "file": path,
+                    "format": summary.format,
+                    "vaults": summary.vaults,
+                    "items": summary.items,
+                    "archived": summary.archived,
+                    "archivedSkipped": summary.archived_skipped,
+                    "passkeysIncluded": summary.passkeys_included,
+                    "passkeysExcluded": summary.passkeys_excluded,
+                    "note": "This file is unencrypted (mode 0600); delete it once you have imported or backed it up",
+                });
+                if summary.passkeys_excluded > 0 && format == vp_core::export::Format::Json {
+                    result["passkeysNote"] = json!(
+                        "Passkey private keys were left out by default; pass --include-passkeys to include them"
+                    );
+                }
+                Ok(result)
             }
             Request::PhonePair { endpoint } => self.pair_phone(requester, endpoint).await,
             Request::PhoneUnlock { days, off } => {
@@ -3191,4 +3292,86 @@ fn vault_name_ok(name: &str) -> Result<(), Failure> {
         ));
     }
     Ok(())
+}
+
+fn check_export_target(target: &std::path::Path) -> Result<(), Failure> {
+    if !target.is_absolute() {
+        return Err(Failure::new("Choose an absolute path for the export file"));
+    }
+    if target.file_name().is_none() {
+        return Err(Failure::new("Choose a file path for the export"));
+    }
+    if target.symlink_metadata().is_ok() {
+        return Err(Failure::new(
+            "Refusing to overwrite an existing file; choose a new path",
+        ));
+    }
+    let Some(parent) = target.parent() else {
+        return Err(Failure::new("Choose a file path for the export"));
+    };
+    if !parent.is_dir() {
+        return Err(Failure::new(format!(
+            "The destination directory {} does not exist",
+            parent.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Writes an unencrypted export atomically with mode 0600, refusing to
+/// overwrite an existing file or symlink.
+fn write_export_file(target: &std::path::Path, bytes: &[u8]) -> Result<(), Failure> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    check_export_target(target)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| Failure::new("Choose a file path for the export"))?;
+    let tag: [u8; 8] = vp_crypto::random();
+    let suffix: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp = parent.join(format!(
+        ".visipass-export-{}-{suffix}.tmp",
+        std::process::id(),
+    ));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Failure::new(format!(
+            "Could not write {}: {}",
+            target.display(),
+            e.kind()
+        )));
+    }
+    let placed = match std::fs::hard_link(&tmp, target) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(Failure::new(
+            "Refusing to overwrite an existing file; choose a new path",
+        )),
+        Err(_) => {
+            if target.symlink_metadata().is_ok() {
+                Err(Failure::new(
+                    "Refusing to overwrite an existing file; choose a new path",
+                ))
+            } else {
+                std::fs::rename(&tmp, target).map_err(|e| {
+                    Failure::new(format!(
+                        "Could not write {}: {}",
+                        target.display(),
+                        e.kind()
+                    ))
+                })
+            }
+        }
+    };
+    let _ = std::fs::remove_file(&tmp);
+    placed
 }

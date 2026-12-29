@@ -1452,6 +1452,134 @@ impl<U: Unlock> NativeBackend<U> {
         })
     }
 
+    /// Checks the master password afresh, without changing the daemon's lock
+    /// state, and returns the requested vaults and items for export.
+    pub async fn export(
+        &self,
+        password: Secret,
+        options: vp_core::export::Options,
+    ) -> Result<vp_core::export::Bundle, Failure> {
+        if !self.inner.paths.exists() {
+            return Err(Failure::new(
+                "There is no VisiPass vault yet. Run `vp init` to create one",
+            ));
+        }
+        let secret = self.secret_key()?;
+        let paths = self.inner.paths.clone();
+        tokio::task::spawn_blocking(move || {
+            let store = Store::open(&paths.vault, &paths.sequence).map_err(failure)?;
+            let unlocked = store.unlock(password.expose(), &secret).map_err(failure)?;
+            let opened = load(&store, unlocked)?;
+            let mut vaults: Vec<VaultRef> = match options.vault.as_deref() {
+                Some(wanted) => vec![opened.vault(wanted)?.clone()],
+                None => opened.vaults.clone(),
+            };
+            vaults.sort_by(|a, b| {
+                a.name
+                    .to_lowercase()
+                    .cmp(&b.name.to_lowercase())
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let mut archived_skipped = 0usize;
+            let mut exported_vaults = Vec::with_capacity(vaults.len());
+            for vault in vaults {
+                let mut entries: Vec<&Entry> = opened
+                    .entries
+                    .iter()
+                    .filter(|e| e.vault_id == vault.id)
+                    .collect();
+                entries.sort_by(|a, b| {
+                    a.overview
+                        .title
+                        .to_lowercase()
+                        .cmp(&b.overview.title.to_lowercase())
+                        .then_with(|| a.item_id.cmp(&b.item_id))
+                });
+                let mut items = Vec::new();
+                for entry in entries {
+                    if entry.overview.archived && !options.include_archived {
+                        archived_skipped += 1;
+                        continue;
+                    }
+                    let d = details(&store, &opened, &vault.id, &entry.item_id)?;
+                    let include_keys =
+                        options.include_passkeys && options.format == vp_core::export::Format::Json;
+                    let mut passkeys = Vec::new();
+                    for info in &entry.overview.passkeys {
+                        let stored = d
+                            .passkeys
+                            .iter()
+                            .find(|p| p.credential_id == info.credential_id);
+                        passkeys.push(vp_core::export::ExportPasskey {
+                            credential_id: info.credential_id.clone(),
+                            rp_id: info.rp_id.clone(),
+                            user_name: info.user_name.clone(),
+                            created_at: info.created_at.clone(),
+                            user_handle: include_keys
+                                .then(|| stored.map(|s| s.user_handle.clone()))
+                                .flatten(),
+                            user_display_name: include_keys
+                                .then(|| {
+                                    stored
+                                        .map(|s| s.user_display_name.clone())
+                                        .filter(|s| !s.is_empty())
+                                })
+                                .flatten(),
+                            private_key: include_keys
+                                .then(|| stored.map(|s| s.key.clone()))
+                                .flatten(),
+                        });
+                    }
+                    for stored in &d.passkeys {
+                        if passkeys
+                            .iter()
+                            .any(|p| p.credential_id == stored.credential_id)
+                        {
+                            continue;
+                        }
+                        passkeys.push(vp_core::export::ExportPasskey {
+                            credential_id: stored.credential_id.clone(),
+                            rp_id: stored.rp_id.clone(),
+                            user_name: String::new(),
+                            created_at: None,
+                            user_handle: include_keys.then(|| stored.user_handle.clone()),
+                            user_display_name: include_keys
+                                .then(|| stored.user_display_name.clone())
+                                .filter(|s| !s.is_empty()),
+                            private_key: include_keys.then(|| stored.key.clone()),
+                        });
+                    }
+                    items.push(vp_core::export::ExportItem {
+                        id: entry.item_id.clone(),
+                        title: entry.overview.title.clone(),
+                        category: entry.overview.category.clone(),
+                        tags: entry.overview.tags.clone(),
+                        urls: entry.overview.urls.clone(),
+                        favorite: entry.overview.favorite,
+                        archived: entry.overview.archived,
+                        created_at: entry.overview.created_at.clone(),
+                        updated_at: entry.overview.updated_at.clone(),
+                        sections: d.sections,
+                        fields: d.fields,
+                        passkeys,
+                    });
+                }
+                exported_vaults.push(vp_core::export::ExportVault {
+                    id: vault.id,
+                    name: vault.name,
+                    items,
+                });
+            }
+            Ok(vp_core::export::Bundle {
+                exported_at: vp_core::time::now_rfc3339(),
+                vaults: exported_vaults,
+                archived_skipped,
+            })
+        })
+        .await
+        .map_err(|_| Failure::new("Exporting the vault failed"))?
+    }
+
     fn secret_key(&self) -> Result<SecretKey, Failure> {
         let keys = &self.inner.secret_keys;
         let text = keys.read()?.ok_or_else(|| {
