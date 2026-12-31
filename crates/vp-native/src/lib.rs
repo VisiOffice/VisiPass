@@ -1996,22 +1996,25 @@ fn save_replacing(
     Ok(item)
 }
 
+/// Owner-only on Unix. On Windows the vault lives under the user's profile,
+/// whose inherited ACL already shuts out other users.
 fn private_dir(dir: &std::path::Path) -> Result<(), Failure> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
         .create(dir)
         .map_err(|_| Failure::new(format!("Could not create {}", dir.display())))
 }
 
 fn write_private(path: &std::path::Path, contents: &[u8]) -> Result<(), Failure> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options
         .open(path)
         .map_err(|_| Failure::new(format!("Could not create {}", path.display())))?;
     file.write_all(contents)

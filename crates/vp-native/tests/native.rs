@@ -398,12 +398,15 @@ async fn the_vault_file_holds_no_plaintext() {
             "{needle} is in the vault file"
         );
     }
-    let mode = std::os::unix::fs::PermissionsExt::mode(
-        &std::fs::metadata(paths(&dir).secret_key)
-            .unwrap()
-            .permissions(),
-    );
-    assert_eq!(mode & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(paths(&dir).secret_key)
+                .unwrap()
+                .permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600);
+    }
 }
 
 #[tokio::test]
