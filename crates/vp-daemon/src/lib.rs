@@ -29,7 +29,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
 use vp_core::backend::{Backend, SyncOp};
 use vp_core::ipc::{Envelope, Operation, PROTOCOL_VERSION, PasteMode, Request, Response, Usage};
 use vp_core::{Failure, audit, find, passkey, time};
@@ -3078,19 +3078,9 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
         }
     }
 
-    async fn connection(self: Arc<Self>, stream: UnixStream) {
-        let Ok(credentials) = stream.peer_cred() else {
-            return;
-        };
-        // Same-user only; the socket's directory is 0700 as well.
-        if credentials.uid() != unsafe { libc::getuid() } {
-            return;
-        }
-        let pid = credentials
-            .pid()
-            .and_then(|p| u32::try_from(p).ok())
-            .unwrap_or(0);
-        let (read, mut write) = stream.into_split();
+    /// `pid`: the peer, from the transport, which admits this user only.
+    async fn connection(self: Arc<Self>, stream: vp_ipc::Connection, pid: u32) {
+        let (read, mut write) = tokio::io::split(stream);
         let mut line = String::new();
         let response = match BufReader::new(read.take(MAX_REQUEST_BYTES))
             .read_line(&mut line)
@@ -3271,11 +3261,11 @@ impl<B: Backend, A: Approver> Daemon<B, A> {
         }
     }
 
-    pub async fn serve(self: Arc<Self>, listener: UnixListener) {
+    pub async fn serve(self: Arc<Self>, mut listener: vp_ipc::Listener) {
         loop {
             match listener.accept().await {
-                Ok((stream, _)) => {
-                    tokio::spawn(Arc::clone(&self).connection(stream));
+                Ok((stream, pid)) => {
+                    tokio::spawn(Arc::clone(&self).connection(stream, pid));
                 }
                 Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
             }
