@@ -103,7 +103,10 @@ fn files(root: &Path) -> Vec<String> {
             if path.is_dir() {
                 stack.push(path);
             } else {
-                out.push(path.strip_prefix(root).unwrap().display().to_string());
+                // Names as the folder's storage spells them, `/` on every platform.
+                let relative = path.strip_prefix(root).unwrap();
+                let parts: Vec<_> = relative.iter().map(|p| p.to_string_lossy()).collect();
+                out.push(parts.join("/"));
             }
         }
     }
