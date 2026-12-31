@@ -67,3 +67,49 @@ mod windows {
         assert!(vp_trust::signer(&me).is_none());
     }
 }
+
+#[cfg(windows)]
+mod browsers {
+    #[test]
+    fn installed_browsers_are_recognised_and_copies_are_not() {
+        let installed: Vec<(std::path::PathBuf, &str)> = [
+            (
+                vp_trust::program_files().unwrap(),
+                r"Google\Chrome\Application\chrome.exe",
+                "Chrome",
+            ),
+            (
+                vp_trust::program_files_x86().unwrap(),
+                r"Microsoft\Edge\Application\msedge.exe",
+                "Edge",
+            ),
+        ]
+        .into_iter()
+        .map(|(root, relative, label)| (root.join(relative), label))
+        .filter(|(path, _)| path.is_file())
+        .collect();
+        assert!(!installed.is_empty(), "the runner has Chrome or Edge");
+        for (path, label) in &installed {
+            assert_eq!(vp_trust::browser(path), Some(*label), "{path:?}");
+            // The same signed file anywhere else is not the browser.
+            let dir = tempfile::tempdir().unwrap();
+            let copy = dir.path().join(path.file_name().unwrap());
+            std::fs::copy(path, &copy).unwrap();
+            assert!(vp_trust::signer(&copy).is_some());
+            assert_eq!(vp_trust::browser(&copy), None);
+        }
+        // Signed by someone else, in Program Files: not a browser.
+        let pwsh = vp_trust::program_files()
+            .unwrap()
+            .join(r"PowerShell\7\pwsh.exe");
+        if pwsh.is_file() {
+            assert_eq!(vp_trust::browser(&pwsh), None);
+        }
+    }
+
+    #[test]
+    fn the_system_directory_holds_cmd() {
+        let cmd = vp_trust::system_dir().unwrap().join("cmd.exe");
+        assert!(cmd.is_file(), "{cmd:?}");
+    }
+}
