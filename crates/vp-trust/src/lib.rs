@@ -13,7 +13,9 @@ use std::path::PathBuf;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{Signer, program_files, signer};
+pub use windows::{
+    Signer, browser, program_files, program_files_x86, same_path, signer, system_dir,
+};
 
 /// Beside the real visipassd, not a link to it: macOS reports the path it was
 /// started by. `name` without `.exe`, on Windows too.

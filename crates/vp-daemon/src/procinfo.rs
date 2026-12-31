@@ -336,11 +336,45 @@ pub fn started_by_browser(pid: u32) -> bool {
     signed
 }
 
-/// Browsers on Windows: not yet. Accepting one needs its Authenticode signer
-/// checked, as macOS checks the team; until then the extension is refused.
+/// See the Linux version. Chrome and Edge start the host through
+/// `cmd.exe /d /s /c`, so one hop through the system's own cmd.exe (found from
+/// the system directory, not %ComSpec%) is allowed; the process above it must
+/// be a browser at its system install path, signed by its maker
+/// ([`vp_trust::browser`]). Verdicts are kept per browser process, as on macOS.
 #[cfg(windows)]
-pub fn started_by_browser(_pid: u32) -> bool {
-    false
+pub fn started_by_browser(pid: u32) -> bool {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static VERDICTS: Mutex<Option<HashMap<(u32, u64), bool>>> = Mutex::new(None);
+    let Some(mut parent) = stat(pid).as_ref().and_then(parent_of) else {
+        return false;
+    };
+    let system_cmd = vp_trust::system_dir().map(|dir| dir.join("cmd.exe"));
+    if let (Some(exe), Some(cmd)) = (exe(parent), &system_cmd)
+        && vp_trust::same_path(Path::new(&exe), cmd)
+    {
+        let Some(above) = stat(parent).as_ref().and_then(parent_of) else {
+            return false;
+        };
+        parent = above;
+    }
+    let Some(start) = stat(parent).map(|s| s.start) else {
+        return false;
+    };
+    if let Some(known) = VERDICTS
+        .lock()
+        .ok()
+        .and_then(|v| v.as_ref()?.get(&(parent, start)).copied())
+    {
+        return known;
+    }
+    let verdict = exe(parent).is_some_and(|exe| vp_trust::browser(Path::new(&exe)).is_some());
+    if let Ok(mut verdicts) = VERDICTS.lock() {
+        verdicts
+            .get_or_insert_default()
+            .insert((parent, start), verdict);
+    }
+    verdict
 }
 
 /// When `pid` started, in the platform's own units; for tests that stand in
