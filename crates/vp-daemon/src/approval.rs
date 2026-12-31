@@ -149,26 +149,12 @@ pub enum Desktop {
     Unavailable,
 }
 
-/// Where VisiPass runs its own helpers from: never PATH, which the caller sets.
-#[cfg(not(target_os = "macos"))]
-const SYSTEM_DIRS: [&str; 2] = ["/usr/bin", "/usr/local/bin"];
-/// Homebrew leaves /usr/local/bin writable by the user on macOS.
-#[cfg(target_os = "macos")]
-const SYSTEM_DIRS: [&str; 1] = ["/usr/bin"];
-
 /// Part of the system on macOS, under System Integrity Protection.
 const OSASCRIPT: &str = "/usr/bin/osascript";
 
 /// A helper program the daemon trusts with approvals, the app socket or the
-/// Emergency Kit: beside visipassd, else in the system directories.
-pub(crate) fn trusted_program(name: &str) -> Option<PathBuf> {
-    beside_self(name).or_else(|| {
-        SYSTEM_DIRS
-            .iter()
-            .map(|dir| PathBuf::from(dir).join(name))
-            .find(|p| p.is_file())
-    })
-}
+/// Emergency Kit; see [`vp_trust`].
+pub(crate) use vp_trust::trusted_program;
 
 /// The graphical session, as the environment variables its programs need, found
 /// from the sockets themselves: `$WAYLAND_DISPLAY` and `$DISPLAY` are kept only
@@ -220,15 +206,6 @@ pub fn find_display() -> Vec<(&'static str, std::ffi::OsString)> {
         found.push(("DISPLAY", display.into()));
     }
     found
-}
-
-/// Beside the real visipassd, not a link to it: macOS reports the path it was
-/// started by.
-pub(crate) fn beside_self(name: &str) -> Option<PathBuf> {
-    let exe = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .ok()?;
-    Some(exe.parent()?.join(name)).filter(|p| p.is_file())
 }
 
 impl Desktop {
