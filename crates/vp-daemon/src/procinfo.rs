@@ -60,213 +60,34 @@ impl Requester {
     }
 }
 
-use os::{argv, comm, cwd, exe, stat};
+use vp_process::{Stat, argv, comm, cwd, exe, stat};
 
-struct Stat {
-    ppid: u32,
-    /// Only ever compared for equality: clock ticks since boot on Linux,
-    /// microseconds since the epoch on macOS.
-    start: u64,
+/// The parent to walk to next, if it is one: on Windows a parent that exited
+/// leaves its pid for reuse, and a process that started after `s` is not its
+/// parent. Never pid 0 or 1 (init, launchd).
+fn parent_of(s: &Stat) -> Option<u32> {
+    if s.ppid <= 1 {
+        return None;
+    }
+    stat(s.ppid).filter(|p| p.start <= s.start).map(|_| s.ppid)
 }
 
-/// What we read about another process, per platform. Every function returns
-/// nothing rather than failing when the process is gone or not readable.
-#[cfg(target_os = "linux")]
-mod os {
-    use super::Stat;
-    use std::path::PathBuf;
-
-    pub(super) fn stat(pid: u32) -> Option<Stat> {
-        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        // comm may contain spaces and parentheses; the fields start after the last ')'.
-        let fields: Vec<&str> = text
-            .get(text.rfind(')')? + 1..)?
-            .split_whitespace()
-            .collect();
-        Some(Stat {
-            ppid: fields.get(1)?.parse().ok()?,
-            start: fields.get(19)?.parse().ok()?,
-        })
-    }
-
-    pub(super) fn comm(pid: u32) -> Option<String> {
-        std::fs::read_to_string(format!("/proc/{pid}/comm"))
-            .ok()
-            .map(|c| c.trim().to_string())
-    }
-
-    pub(super) fn argv(pid: u32) -> Vec<String> {
-        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        cmdline
-            .split(|b| *b == 0)
-            .filter(|a| !a.is_empty())
-            .map(|a| String::from_utf8_lossy(a).into_owned())
-            .collect()
-    }
-
-    pub(super) fn exe(pid: u32) -> Option<String> {
-        std::fs::read_link(format!("/proc/{pid}/exe"))
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned())
-    }
-
-    pub(super) fn cwd(pid: u32) -> Option<PathBuf> {
-        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
-    }
-}
-
-/// libproc and sysctl. They read same-user processes without extra
-/// entitlements, which is all the daemon needs: it only serves its own user.
-#[cfg(target_os = "macos")]
-mod os {
-    use super::Stat;
-    use std::ffi::CStr;
-    use std::mem::{MaybeUninit, size_of};
-    use std::path::PathBuf;
-
-    fn bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
-        let pid = libc::c_int::try_from(pid).ok()?;
-        let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-        let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        // SAFETY: the buffer is exactly `size` bytes and the kernel writes at most that.
-        let written = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                info.as_mut_ptr().cast(),
-                size,
-            )
-        };
-        // SAFETY: a full-size write initialised the struct (and it was zeroed before).
-        (written == size).then(|| unsafe { info.assume_init() })
-    }
-
-    fn c_text(chars: &[libc::c_char]) -> Option<String> {
-        // SAFETY: c_char and u8 have the same size and alignment.
-        let bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(chars.as_ptr().cast(), chars.len()) };
-        let text = CStr::from_bytes_until_nul(bytes).ok()?.to_string_lossy();
-        (!text.is_empty()).then(|| text.into_owned())
-    }
-
-    pub(super) fn stat(pid: u32) -> Option<Stat> {
-        let info = bsdinfo(pid)?;
-        Some(Stat {
-            ppid: info.pbi_ppid,
-            start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
-        })
-    }
-
-    pub(super) fn comm(pid: u32) -> Option<String> {
-        // pbi_name is the longer form; pbi_comm is cut at 16 bytes.
-        let info = bsdinfo(pid)?;
-        c_text(&info.pbi_name).or_else(|| c_text(&info.pbi_comm))
-    }
-
-    pub(super) fn argv(pid: u32) -> Vec<String> {
-        procargs(pid).unwrap_or_default()
-    }
-
-    /// KERN_PROCARGS2 is argc (a C int), the executable path, NUL padding,
-    /// then argc NUL-terminated arguments, then the environment (never read).
-    fn procargs(pid: u32) -> Option<Vec<String>> {
-        let mut mib = [
-            libc::CTL_KERN,
-            libc::KERN_PROCARGS2,
-            libc::c_int::try_from(pid).ok()?,
-        ];
-        let mut size: libc::size_t = 0;
-        // SAFETY: a null buffer asks only for the size.
-        let sized = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                3,
-                std::ptr::null_mut(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if sized != 0 || size == 0 {
-            return None;
-        }
-        let mut buffer = vec![0u8; size];
-        // SAFETY: the buffer is `size` bytes; the kernel updates `size` to what it wrote.
-        let read = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                3,
-                buffer.as_mut_ptr().cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if read != 0 {
-            return None;
-        }
-        buffer.truncate(size);
-        let argc = usize::try_from(i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?)).ok()?;
-        let rest = buffer.get(4..)?;
-        let path_end = rest.iter().position(|b| *b == 0)?;
-        let args = rest[path_end..]
-            .iter()
-            .position(|b| *b != 0)
-            .map_or(&[][..], |start| &rest[path_end + start..]);
-        Some(
-            args.split(|b| *b == 0)
-                .take(argc)
-                .filter(|a| !a.is_empty())
-                .map(|a| String::from_utf8_lossy(a).into_owned())
-                .collect(),
-        )
-    }
-
-    pub(super) fn exe(pid: u32) -> Option<String> {
-        let pid = libc::c_int::try_from(pid).ok()?;
-        let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-        // SAFETY: the buffer is the size we pass.
-        let len =
-            unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-        let len = usize::try_from(len).ok().filter(|l| *l > 0)?;
-        Some(String::from_utf8_lossy(&buffer[..len]).into_owned())
-    }
-
-    pub(super) fn cwd(pid: u32) -> Option<PathBuf> {
-        let pid = libc::c_int::try_from(pid).ok()?;
-        let mut info = MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
-        let size = size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
-        // SAFETY: as in bsdinfo.
-        let written = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDVNODEPATHINFO,
-                0,
-                info.as_mut_ptr().cast(),
-                size,
-            )
-        };
-        if written != size {
-            return None;
-        }
-        // SAFETY: fully written above.
-        let info = unsafe { info.assume_init() };
-        // vip_path is a MAXPATHLEN char array, split into rows by libc.
-        let path = info.pvi_cdir.vip_path.as_flattened();
-        c_text(path).map(PathBuf::from)
-    }
-}
-
+/// The file name without `.js`, `.mjs` or (any case) `.exe`.
 fn base(path: &str) -> &str {
-    let name = path.rsplit('/').next().unwrap_or(path);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if let Some(at) = name.len().checked_sub(4)
+        && name.is_char_boundary(at)
+        && name[at..].eq_ignore_ascii_case(".exe")
+    {
+        return &name[..at];
+    }
     name.strip_suffix(".js")
         .or_else(|| name.strip_suffix(".mjs"))
         .unwrap_or(name)
 }
 
 // Browsers too: the extension's native-messaging host runs under one.
-const AGENTS: [(&str, &str); 18] = [
+const AGENTS: &[(&str, &str)] = &[
     ("claude", "Claude Code"),
     ("codex", "Codex"),
     ("gemini", "Gemini CLI"),
@@ -286,6 +107,8 @@ const AGENTS: [(&str, &str); 18] = [
     ("Google Chrome", "Chrome"),
     ("Chromium", "Chromium"),
     ("Brave Browser", "Brave"),
+    // Windows; Chrome and Brave are chrome.exe and brave.exe.
+    ("msedge", "Edge"),
 ];
 
 fn agent_name(pid: u32) -> Option<&'static str> {
@@ -307,15 +130,33 @@ fn agent_name(pid: u32) -> Option<&'static str> {
 
 /// Passed over when naming the program that asked: they only carry the request along.
 /// `login` sits between a macOS terminal and its shell.
-const CARRIERS: [&str; 17] = [
-    "sh", "bash", "zsh", "fish", "dash", "nu", "env", "mise", "sudo", "timeout", "xargs", "nohup",
-    "vp", "make", "systemd", "init", "login",
+const CARRIERS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "dash",
+    "nu",
+    "env",
+    "mise",
+    "sudo",
+    "timeout",
+    "xargs",
+    "nohup",
+    "vp",
+    "make",
+    "systemd",
+    "init",
+    "login", // Windows shells.
+    "cmd",
+    "powershell",
+    "pwsh",
 ];
 /// `ruby .../kamal` is kamal.
-const INTERPRETERS: [&str; 9] = [
+const INTERPRETERS: &[&str] = &[
     "ruby", "node", "python", "python3", "perl", "bun", "deno", "bundle", "npx",
 ];
-const TERMINALS: [&str; 12] = [
+const TERMINALS: &[&str] = &[
     "alacritty",
     "ghostty",
     "kitty",
@@ -328,6 +169,8 @@ const TERMINALS: [&str; 12] = [
     "tmux: server",
     "Terminal",
     "iTerm2",
+    // Windows Terminal starts its shells itself; its console host is a sibling.
+    "WindowsTerminal",
 ];
 
 /// The program name a person would recognise for `pid`.
@@ -396,10 +239,8 @@ pub fn human_terminal(pid: u32) -> bool {
             return false;
         }
         seated |= seat(&comm(current).unwrap_or_default());
-        if s.ppid <= 1 {
-            break;
-        }
-        current = s.ppid;
+        let Some(next) = parent_of(&s) else { break };
+        current = next;
     }
     seated
 }
@@ -491,6 +332,13 @@ pub fn started_by_browser(pid: u32) -> bool {
     signed
 }
 
+/// Browsers on Windows: not yet. Accepting one needs its Authenticode signer
+/// checked, as macOS checks the team; until then the extension is refused.
+#[cfg(windows)]
+pub fn started_by_browser(_pid: u32) -> bool {
+    false
+}
+
 /// When `pid` started, in the platform's own units; for tests that stand in
 /// for a live agent process.
 #[cfg(test)]
@@ -540,7 +388,7 @@ fn origin(root: &Path) -> Option<String> {
 
 /// The directory `pid` runs in.
 pub fn working_dir(pid: u32) -> Option<PathBuf> {
-    os::cwd(pid)
+    cwd(pid)
 }
 
 pub fn project_of(cwd: &Path) -> Project {
@@ -574,7 +422,7 @@ pub fn identify(pid: u32) -> Requester {
             && let Some(name) = agent_name(current)
         {
             agent = Some(name.to_string());
-            agent_cwd = os::cwd(current);
+            agent_cwd = vp_process::cwd(current);
             task = Some(ProcessId {
                 pid: current,
                 start: s.start,
@@ -582,10 +430,8 @@ pub fn identify(pid: u32) -> Requester {
             break;
         }
         seated |= seat(&comm(current).unwrap_or_default());
-        if s.ppid <= 1 {
-            break;
-        }
-        current = s.ppid;
+        let Some(next) = parent_of(&s) else { break };
+        current = next;
     }
     if task.is_none() {
         task = parent.and_then(|p| {
@@ -659,6 +505,19 @@ mod tests {
             origin_of(&names(&["zsh", "login", "iTermServer-3.5.14", "iTerm2"])).as_deref(),
             Some("Your terminal")
         );
+    }
+
+    #[test]
+    fn names_programs_on_every_platform() {
+        assert_eq!(base("/usr/bin/claude"), "claude");
+        assert_eq!(base("/home/a/.npm/bin/claude.js"), "claude");
+        assert_eq!(base(r"C:\Users\a\AppData\Roaming\npm\claude.exe"), "claude");
+        assert_eq!(
+            base(r"C:\Program Files\Google\Chrome\Application\CHROME.EXE"),
+            "CHROME"
+        );
+        assert_eq!(base("x.exe.js"), "x.exe");
+        assert_eq!(base("é.exe"), "é");
     }
 
     #[test]

@@ -22,6 +22,7 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 vp-core.workspace = true
 vp-ipc.workspace = true
+vp-process.workspace = true
 vp-native.workspace = true
 vp-phone.workspace = true
 qrcode.workspace = true

@@ -11,6 +11,7 @@ default-members = [
     "crates/vp-sync",
     "crates/vp-op",
     "crates/vp-ipc",
+    "crates/vp-process",
     "crates/vp-daemon",
     "crates/vp-cli",
 ]
@@ -32,6 +33,7 @@ vp-phone = { path = "crates/vp-phone" }
 vp-sync = { path = "crates/vp-sync" }
 vp-daemon = { path = "crates/vp-daemon" }
 vp-ipc = { path = "crates/vp-ipc" }
+vp-process = { path = "crates/vp-process" }
 aho-corasick = "1.1"
 psl = "2"
 url = "2.5"

@@ -29,6 +29,7 @@ crates/vp-op       Backend over 1Password's op (ported from 2password)
 crates/vp-phone    phone approvals: messages between visipassd and a paired phone, HPKE and ECDSA; no I/O
 crates/vp-sync     sync through the person's own folder (§11.1); the files' crypto is vp-store/src/sync.rs
 crates/vp-ipc      vp <-> visipassd transport: Unix socket, or a named pipe on Windows; same user only, peer pid
+crates/vp-process  reads another process (parent, start, name, argv, exe, cwd) on Linux, macOS, Windows
 crates/vp-daemon   visipassd: grants, approval prompt, access log, process identification
 crates/vp-cli      vp: parse flags, call visipassd, print JSON; no logic
 crates/vp-gui   visipass-prompt: GPUI approval window (layer-shell overlay on Wayland), themed from Omarchy;
