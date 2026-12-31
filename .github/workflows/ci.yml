@@ -50,9 +50,9 @@ jobs:
             target/
           key: ${{ runner.os }}-test-${{ hashFiles('**/Cargo.lock') }}
       - name: Lint
-        run: cargo clippy --all-targets -p vp-core -p vp-crypto -p vp-store -p vp-native -p vp-phone -p vp-sync -p vp-op -p vp-ipc -p vp-process -- -D warnings
+        run: cargo clippy --all-targets -p vp-core -p vp-crypto -p vp-store -p vp-native -p vp-phone -p vp-sync -p vp-op -p vp-ipc -p vp-process -p vp-trust -- -D warnings
       - name: Test
-        run: cargo test -p vp-core -p vp-crypto -p vp-store -p vp-native -p vp-phone -p vp-sync -p vp-op -p vp-ipc -p vp-process
+        run: cargo test -p vp-core -p vp-crypto -p vp-store -p vp-native -p vp-phone -p vp-sync -p vp-op -p vp-ipc -p vp-process -p vp-trust
 
   extension:
     runs-on: ubuntu-latest

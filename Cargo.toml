@@ -12,6 +12,7 @@ default-members = [
     "crates/vp-op",
     "crates/vp-ipc",
     "crates/vp-process",
+    "crates/vp-trust",
     "crates/vp-daemon",
     "crates/vp-cli",
 ]
@@ -34,6 +35,7 @@ vp-sync = { path = "crates/vp-sync" }
 vp-daemon = { path = "crates/vp-daemon" }
 vp-ipc = { path = "crates/vp-ipc" }
 vp-process = { path = "crates/vp-process" }
+vp-trust = { path = "crates/vp-trust" }
 aho-corasick = "1.1"
 psl = "2"
 url = "2.5"
