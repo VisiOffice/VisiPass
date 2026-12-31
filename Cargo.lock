@@ -6339,6 +6339,7 @@ dependencies = [
  "vp-native",
  "vp-op",
  "vp-phone",
+ "vp-process",
  "vp-sync",
  "wayland-client",
  "wayland-protocols",
@@ -6412,6 +6413,15 @@ dependencies = [
  "sha2 0.10.9",
  "vp-crypto",
  "zeroize",
+]
+
+[[package]]
+name = "vp-process"
+version = "0.17.8"
+dependencies = [
+ "libc",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
