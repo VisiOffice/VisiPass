@@ -69,6 +69,13 @@ const DELETE_WORD_LEFT: &str = "ctrl-backspace";
 #[cfg(not(target_os = "macos"))]
 const DELETE_WORD_RIGHT: &str = "ctrl-delete";
 
+// Select all, copy, cut and paste: Cmd on macOS, Ctrl elsewhere. GPUI's static
+// bindings take explicit modifiers, not `secondary-`.
+#[cfg(target_os = "macos")]
+const SECONDARY: [&str; 4] = ["cmd-a", "cmd-v", "cmd-c", "cmd-x"];
+#[cfg(not(target_os = "macos"))]
+const SECONDARY: [&str; 4] = ["ctrl-a", "ctrl-v", "ctrl-c", "ctrl-x"];
+
 /// Registers the field's key bindings. Call once at startup.
 pub fn bind_keys(cx: &mut App) {
     let context = Some("TextInput");
@@ -85,10 +92,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(SELECT_WORD_RIGHT, SelectWordRight, context),
         KeyBinding::new(DELETE_WORD_LEFT, DeleteWordLeft, context),
         KeyBinding::new(DELETE_WORD_RIGHT, DeleteWordRight, context),
-        KeyBinding::new("secondary-a", SelectAll, context),
-        KeyBinding::new("secondary-v", Paste, context),
-        KeyBinding::new("secondary-c", Copy, context),
-        KeyBinding::new("secondary-x", Cut, context),
+        KeyBinding::new(SECONDARY[0], SelectAll, context),
+        KeyBinding::new(SECONDARY[1], Paste, context),
+        KeyBinding::new(SECONDARY[2], Copy, context),
+        KeyBinding::new(SECONDARY[3], Cut, context),
         KeyBinding::new("home", Home, context),
         KeyBinding::new("end", End, context),
         KeyBinding::new("enter", Submit, context),
