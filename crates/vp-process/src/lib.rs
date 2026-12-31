@@ -5,6 +5,19 @@
 
 pub use os::{argv, comm, cwd, exe, stat};
 
+/// Whether `pid` runs where a person can be: on Windows, a logon session
+/// (console or Remote Desktop), not session 0, where services run. Always
+/// true on Unix, where the terminal ancestry alone decides.
+pub fn interactive(pid: u32) -> bool {
+    #[cfg(windows)]
+    return os::session(pid).is_some_and(|s| s != 0);
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stat {
     pub ppid: u32,
@@ -225,6 +238,14 @@ mod os {
         QueryFullProcessImageNameW,
     };
     use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+    pub(crate) fn session(pid: u32) -> Option<u32> {
+        let mut session = 0u32;
+        (unsafe {
+            windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(pid, &mut session)
+        } != 0)
+            .then_some(session)
+    }
 
     /// GetExitCodeProcess's answer for a process still running.
     const STILL_ACTIVE: u32 = 259;
