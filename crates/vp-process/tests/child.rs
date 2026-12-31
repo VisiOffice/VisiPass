@@ -51,6 +51,12 @@ fn reads_a_child_process() {
     let cwd = vp_process::cwd(pid).expect("the child's working directory");
     assert!(same_dir(&cwd, dir.path()), "{cwd:?} vs {:?}", dir.path());
 
+    // A child shares its parent's session (CI may run in session 0).
+    assert_eq!(
+        vp_process::interactive(pid),
+        vp_process::interactive(std::process::id())
+    );
+
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(vp_process::stat(pid).is_none_or(|s| s.start != stat.start));

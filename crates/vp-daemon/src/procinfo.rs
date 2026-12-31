@@ -219,7 +219,11 @@ fn origin_of(names: &[String]) -> Option<String> {
 
 /// Where a person can be sitting: a terminal emulator's window, an SSH session,
 /// a console login. Not tmux or screen: an agent can start one detached and type
-/// into it.
+/// into it. Not an editor's terminal (VS Code's): agents built into the editor
+/// run their commands there with no agent process above them. Not Explorer on
+/// Windows: anything can start a program through it, shedding its ancestry; a
+/// console window opened from the Start menu is not a seat either, so commands
+/// only for the person run in Windows Terminal or over SSH.
 fn seat(comm: &str) -> bool {
     (TERMINALS.contains(&comm) && !comm.starts_with("tmux"))
         || comm.starts_with("sshd")
@@ -242,7 +246,7 @@ pub fn human_terminal(pid: u32) -> bool {
         let Some(next) = parent_of(&s) else { break };
         current = next;
     }
-    seated
+    seated && vp_process::interactive(pid)
 }
 
 /// Where the system installs the Chromium-family browsers the extension runs in.
@@ -452,7 +456,7 @@ pub fn identify(pid: u32) -> Requester {
         agent,
         origin,
         task,
-        seated,
+        seated: seated && vp_process::interactive(pid),
         // An agent's project is its session's, wherever the command it ran has
         // changed directory to: `cd ../other-repo` does not borrow that repo's grants.
         project: project_of(agent_cwd.as_deref().unwrap_or(&cwd)),
@@ -469,6 +473,10 @@ mod tests {
         for comm in ["alacritty", "kitty", "sshd-session", "sshd", "login"] {
             assert!(seat(comm), "{comm}");
         }
+        // Windows: Windows Terminal and OpenSSH's sshd and sshd-session.
+        for comm in ["WindowsTerminal", "sshd-session"] {
+            assert!(seat(comm), "{comm}");
+        }
         for comm in [
             "tmux: server",
             "screen",
@@ -476,6 +484,13 @@ mod tests {
             "bash",
             "claude",
             "systemd",
+            "code",
+            "Code",
+            "explorer",
+            "conhost",
+            "OpenConsole",
+            "cmd",
+            "pwsh",
         ] {
             assert!(!seat(comm), "{comm}");
         }
