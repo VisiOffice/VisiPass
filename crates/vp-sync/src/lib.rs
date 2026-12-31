@@ -116,14 +116,13 @@ impl Storage for Folder {
     /// and a reader never sees a half-written file under the real name.
     fn create(&self, relative: &str, bytes: &[u8]) -> Result<Created> {
         use std::io::Write;
-        use std::os::unix::fs::DirBuilderExt;
         let target = self.path(relative);
         let dir = target.parent().unwrap_or(&self.root).to_path_buf();
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|_| io("create", &dir))?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir).map_err(|_| io("create", &dir))?;
         if let Some(existing) = self.read(relative)? {
             return Ok(Created::Exists(existing));
         }
