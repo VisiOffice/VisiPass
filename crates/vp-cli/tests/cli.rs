@@ -244,7 +244,7 @@ impl World {
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             runtime.block_on(async move {
-                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+                let listener = vp_ipc::Listener::bind(&vp_ipc::Address(socket.clone())).unwrap();
                 let op = OpBackend::with_program(op, vec!["helper".into()]);
                 if native {
                     let paths = vp_native::Paths {

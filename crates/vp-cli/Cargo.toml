@@ -15,6 +15,7 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 vp-core.workspace = true
+vp-ipc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

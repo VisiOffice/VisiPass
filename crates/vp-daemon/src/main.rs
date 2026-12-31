@@ -1,6 +1,5 @@
 use std::io::IsTerminal;
 use std::sync::Arc;
-use tokio::net::UnixListener;
 use vp_daemon::approval::Desktop;
 use vp_daemon::phones::{Phones, WithPhoneUnlock, WithPhones};
 use vp_daemon::routed::{Routed, WindowUnlock};
@@ -93,7 +92,9 @@ async fn listen_for_phones(phones: Arc<Phones>) {
 }
 
 async fn run(approver: Desktop) {
-    let socket = paths::socket();
+    let address =
+        vp_ipc::default_address().unwrap_or_else(|_| fail("could not name its listening address"));
+    let socket = address.0.clone();
     let state = paths::state_dir();
     for dir in [socket.parent(), Some(state.as_path())]
         .into_iter()
@@ -103,13 +104,13 @@ async fn run(approver: Desktop) {
             fail(&format!("could not create {}", dir.display()));
         }
     }
-    if tokio::net::UnixStream::connect(&socket).await.is_ok() {
-        eprintln!("visipassd: already running at {}", socket.display());
+    if vp_ipc::answers(&address) {
+        eprintln!("visipassd: already running at {address}");
         return;
     }
     let _ = std::fs::remove_file(&socket);
-    let listener = UnixListener::bind(&socket)
-        .unwrap_or_else(|_| fail(&format!("could not listen on {}", socket.display())));
+    let listener = vp_ipc::Listener::bind(&address)
+        .unwrap_or_else(|_| fail(&format!("could not listen on {address}")));
 
     let exe =
         std::env::current_exe().unwrap_or_else(|_| fail("could not locate its own executable"));

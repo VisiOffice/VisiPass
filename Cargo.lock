@@ -6806,6 +6806,7 @@ dependencies = [
  "vp-core",
  "vp-crypto",
  "vp-daemon",
+ "vp-ipc",
  "vp-native",
  "vp-op",
 ]
@@ -6865,6 +6866,7 @@ dependencies = [
  "tokio-tungstenite",
  "vp-core",
  "vp-crypto",
+ "vp-ipc",
  "vp-native",
  "vp-op",
  "vp-phone",
@@ -6888,6 +6890,17 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "unicode-segmentation",
  "vp-core",
+]
+
+[[package]]
+name = "vp-ipc"
+version = "0.17.8"
+dependencies = [
+ "libc",
+ "tempfile",
+ "tokio",
+ "vp-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,8 +1,6 @@
 //! Talks to visipassd, starting it if needed.
 
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -14,7 +12,7 @@ use vp_core::ipc::{Envelope, PROTOCOL_VERSION, Request, Response};
 // pairing a phone waits up to five minutes for the scan, then asks to confirm.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(600);
 
-pub use vp_core::paths::{socket, state_dir};
+pub use vp_core::paths::state_dir;
 
 /// visipassd next to this binary, else on PATH. The link resolved: on macOS
 /// `vp` is linked onto PATH from inside VisiPass.app.
@@ -53,9 +51,10 @@ fn start_daemon() -> Result<(), Failure> {
     Ok(())
 }
 
-pub fn connect(autostart: bool) -> Result<UnixStream, Failure> {
-    let path = socket();
-    if let Ok(stream) = UnixStream::connect(&path) {
+pub fn connect(autostart: bool) -> Result<vp_ipc::Stream, Failure> {
+    let address = vp_ipc::default_address()
+        .map_err(|_| Failure::new("Could not name visipassd's address"))?;
+    if let Ok(stream) = vp_ipc::Stream::connect(&address) {
         return Ok(stream);
     }
     if !autostart {
@@ -64,7 +63,7 @@ pub fn connect(autostart: bool) -> Result<UnixStream, Failure> {
     start_daemon()?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if let Ok(stream) = UnixStream::connect(&path) {
+        if let Ok(stream) = vp_ipc::Stream::connect(&address) {
             return Ok(stream);
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -74,7 +73,7 @@ pub fn connect(autostart: bool) -> Result<UnixStream, Failure> {
     ))
 }
 
-pub fn call_with(stream: UnixStream, request: Request) -> Result<Value, Failure> {
+pub fn call_with(mut stream: vp_ipc::Stream, request: Request) -> Result<Value, Failure> {
     let lost = || {
         Failure::new(
             "Lost the connection to visipassd. Do not retry a write; check with vp find first",
@@ -90,15 +89,8 @@ pub fn call_with(stream: UnixStream, request: Request) -> Result<Value, Failure>
     })
     .map_err(|_| Failure::new("Could not encode the request"))?;
     line.push('\n');
-    let mut writer = &stream;
-    writer.write_all(line.as_bytes()).map_err(|_| lost())?;
-    stream
-        .set_read_timeout(Some(RESPONSE_TIMEOUT))
-        .map_err(|_| lost())?;
-    let mut reply = String::new();
-    BufReader::new(&stream)
-        .read_line(&mut reply)
-        .map_err(|_| lost())?;
+    stream.send(line.as_bytes()).map_err(|_| lost())?;
+    let reply = stream.read_line(RESPONSE_TIMEOUT).map_err(|_| lost())?;
     match serde_json::from_str::<Response>(&reply).map_err(|_| lost())? {
         Response::Ok { result, .. } => Ok(result),
         Response::Err { error, .. } => Err(Failure::new(error)),
