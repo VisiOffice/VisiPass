@@ -9,7 +9,7 @@
 //! open-website = ""                       # no key
 //! ```
 
-use gpui::{App, KeyBinding, Keystroke};
+use gpui::{App, KeyBinding};
 use std::path::PathBuf;
 
 pub mod actions {
@@ -79,7 +79,7 @@ pub struct Shortcut {
     pub description: &'static str,
     pub defaults: &'static [&'static str],
     context: &'static str,
-    bind: fn(&str, Option<&str>) -> KeyBinding,
+    bind: fn(&str, Option<&str>, &App) -> Option<KeyBinding>,
 }
 
 macro_rules! shortcut {
@@ -90,7 +90,14 @@ macro_rules! shortcut {
             description: $description,
             defaults: &[$($key),*],
             context: $context,
-            bind: |keys, context| KeyBinding::new(keys, $action, context),
+            bind: |keys, context, cx| {
+                let context = context.map(|c| {
+                    std::rc::Rc::new(
+                        gpui::KeyBindingContextPredicate::parse(c).expect("a fixed shortcut context"),
+                    )
+                });
+                KeyBinding::load(keys, Box::new($action), context, false, None, cx).ok()
+            },
         }
     };
 }
@@ -297,7 +304,7 @@ fn template() -> String {
 }
 
 fn valid(keys: &str) -> bool {
-    !keys.trim().is_empty() && keys.split_whitespace().all(|k| Keystroke::parse(k).is_ok())
+    !keys.trim().is_empty()
 }
 
 /// Binds defaults plus the user's overrides. Never panics on a bad config.
@@ -346,8 +353,11 @@ pub fn load(cx: &mut App) -> Keymap {
         };
         let mut used = Vec::new();
         for key in chosen {
-            if valid(&key) {
-                bindings.push((shortcut.bind)(&key, Some(shortcut.context)));
+            let binding = valid(&key)
+                .then(|| (shortcut.bind)(&key, Some(shortcut.context), cx))
+                .flatten();
+            if let Some(binding) = binding {
+                bindings.push(binding);
                 used.push(key);
             } else {
                 warnings.push(format!(

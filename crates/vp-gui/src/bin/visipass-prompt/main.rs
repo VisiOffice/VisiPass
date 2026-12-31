@@ -66,7 +66,7 @@ fn options(overlay: bool, title: &str, height: f32, own_top: bool, cx: &App) -> 
     let mut options = WindowOptions {
         titlebar: None,
         app_id: Some("visipass-prompt".into()),
-        window_bounds: Some(WindowBounds::centered(size, cx)),
+        window_bounds: Some(WindowBounds::centered(None, size, cx)),
         is_resizable: false,
         focus: true,
         show: true,
@@ -214,10 +214,10 @@ fn main() {
         .with_assets(vp_gui::assets::Assets)
         .run(move |cx: &mut App| {
             vp_gui::text_input::bind_keys(cx);
-            let open = |overlay: bool, cx: &mut App| -> Result<(), ()> {
+            let open = move |overlay: bool, cx: &mut App| -> gpui::Task<Result<(), ()>> {
                 let (prompt, theme) = (prompt.clone(), theme.clone());
                 if prompt.paste.is_some() {
-                    cx.open_window(
+                    let opening = cx.open_window(
                         options(
                             overlay,
                             "VisiPass: add a secret",
@@ -228,11 +228,10 @@ fn main() {
                         move |window, cx| {
                             cx.new(|cx| paste::PasteView::new(prompt, theme, overlay, window, cx))
                         },
-                    )
-                    .map(|_| ())
-                    .map_err(|_| ())
+                    );
+                    cx.spawn(async move |_| opening.await.map(|_| ()).map_err(|_| ()))
                 } else {
-                    cx.open_window(
+                    let opening = cx.open_window(
                         options(
                             overlay,
                             "VisiPass approval",
@@ -246,16 +245,22 @@ fn main() {
                             window.focus(&focus, cx);
                             view
                         },
-                    )
-                    .map(|_| ())
-                    .map_err(|_| ())
+                    );
+                    cx.spawn(async move |_| opening.await.map(|_| ()).map_err(|_| ()))
                 }
             };
             // Prefer the overlay; fall back to a window when the compositor has no layer-shell.
-            if !(overlay && open(true, cx).is_ok()) && open(false, cx).is_err() {
-                eprintln!("visipass-prompt: could not open a window");
-                cx.quit();
-            }
+            // If neither opens, nothing was approved: quit, which the daemon reads as Deny.
+            cx.spawn(async move |cx| {
+                if overlay && cx.update(|cx| open(true, cx)).await.is_ok() {
+                    return;
+                }
+                if cx.update(|cx| open(false, cx)).await.is_err() {
+                    eprintln!("visipass-prompt: could not open a window");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
             // A program started from a terminal opens behind it on macOS unless it asks.
             #[cfg(target_os = "macos")]
             cx.activate(true);

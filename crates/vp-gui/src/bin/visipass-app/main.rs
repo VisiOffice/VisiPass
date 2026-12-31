@@ -52,18 +52,25 @@ fn main() {
                     ..Default::default()
                 }),
                 app_id: Some("visipass".into()),
-                window_bounds: Some(WindowBounds::centered(Size::new(px(1180.), px(760.)), cx)),
+                window_bounds: Some(WindowBounds::centered(
+                    None,
+                    Size::new(px(1180.), px(760.)),
+                    cx,
+                )),
                 ..Default::default()
             };
-            let opened = cx.open_window(options, |window, cx| {
+            let opened = cx.open_window(options, move |window, cx| {
                 cx.new(|cx| {
                     VisiPassApp::new(theme.clone(), client.clone(), keymap.clone(), window, cx)
                 })
             });
-            if opened.is_err() {
-                eprintln!("visipass-app: could not open a window");
-                cx.quit();
-            }
+            cx.spawn(async move |cx| {
+                if opened.await.is_err() {
+                    eprintln!("visipass-app: could not open a window");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
             cx.on_window_closed(|cx, _| cx.quit()).detach();
         });
 }
@@ -74,11 +81,15 @@ fn main() {
 fn open_quick(theme: vp_gui::theme::Theme, client: Arc<client::Client>, cx: &mut App) {
     // `overlay` and `mut` are used only by the layer-shell code on Linux.
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-    let make = |overlay: bool, cx: &mut App| {
+    let make = move |overlay: bool, cx: &mut App| {
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut options = WindowOptions {
             app_id: Some("visipass-quick".into()),
-            window_bounds: Some(WindowBounds::centered(Size::new(px(640.), px(520.)), cx)),
+            window_bounds: Some(WindowBounds::centered(
+                None,
+                Size::new(px(640.), px(520.)),
+                cx,
+            )),
             ..Default::default()
         };
         #[cfg(target_os = "linux")]
@@ -105,10 +116,17 @@ fn open_quick(theme: vp_gui::theme::Theme, client: Arc<client::Client>, cx: &mut
         })
     };
     let wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
-    if !(wayland && make(true, cx).is_ok()) && make(false, cx).is_err() {
-        eprintln!("visipass-app: could not open Quick Access");
-        cx.quit();
-    }
+    cx.spawn(async move |cx| {
+        // Prefer the overlay; fall back to a window when the compositor has no layer-shell.
+        if wayland && cx.update(|cx| make(true, cx)).await.is_ok() {
+            return;
+        }
+        if cx.update(|cx| make(false, cx)).await.is_err() {
+            eprintln!("visipass-app: could not open Quick Access");
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
 }
 
 fn demo_editor() {
@@ -138,15 +156,20 @@ fn demo_editor() {
             keymap::load(cx);
             let options = WindowOptions {
                 app_id: Some("visipass-demo".into()),
-                window_bounds: Some(WindowBounds::centered(Size::new(px(520.), px(900.)), cx)),
+                window_bounds: Some(WindowBounds::centered(
+                    None,
+                    Size::new(px(520.), px(900.)),
+                    cx,
+                )),
                 ..Default::default()
             };
-            let _ = cx.open_window(options, |window, cx| {
+            cx.open_window(options, move |window, cx| {
                 let vaults = vec![item.vault.clone()];
                 cx.new(|cx| {
                     editor::ItemEditor::new(theme.clone(), item.clone(), vaults, window, cx)
                 })
-            });
+            })
+            .detach();
             cx.on_window_closed(|cx, _| cx.quit()).detach();
         });
 }
